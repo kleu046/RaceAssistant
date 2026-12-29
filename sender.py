@@ -1,0 +1,99 @@
+"""Read Assetto Corsa shared memory on Windows and send it over UDP."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import socket
+import time
+
+from ac import ACSharedMemory
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Send Assetto Corsa telemetry to a RaceAssistant UDP receiver."
+    )
+    parser.add_argument(
+        "--target-ip",
+        required=True,
+        help="LAN IP address of the computer running main.py",
+    )
+    parser.add_argument("--port", type=int, default=20777, help="receiver UDP port")
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=20.0,
+        help="send rate in packets per second (default: 20)",
+    )
+    args = parser.parse_args()
+    if args.port < 1 or args.port > 65535:
+        parser.error("--port must be between 1 and 65535")
+    if args.rate <= 0:
+        parser.error("--rate must be greater than zero")
+    return args
+
+
+def make_payload(static: object, physics: object) -> dict[str, object]:
+    """Select useful fields from the AC shared-memory snapshot."""
+    return {
+        "game": "assetto_corsa",
+        "car": static.car_model,
+        "track": static.track,
+        "speed_kmh": physics.speed_kmh,
+        "rpm": physics.rpms,
+        "gear": physics.gear,
+        "throttle": physics.gas,
+        "brake": physics.brake,
+        "clutch": physics.clutch,
+        "steer": physics.steer_angle,
+        "fuel": physics.fuel,
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    destination = (args.target_ip, args.port)
+    interval = 1.0 / args.rate
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        print(f"Sending AC telemetry to {destination[0]}:{destination[1]}")
+        last_status = 0.0
+
+        while True:
+            try:
+                with ACSharedMemory() as memory:
+                    print("Connected to Assetto Corsa shared memory.")
+                    while True:
+                        started_at = time.monotonic()
+                        static, physics, _graphics = memory.read_snapshot()
+                        payload = json.dumps(
+                            make_payload(static, physics),
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        sock.sendto(payload, destination)
+
+                        now = time.monotonic()
+                        if now - last_status >= 2.0:
+                            print(
+                                f"Sent: {physics.speed_kmh:.1f} km/h, "
+                                f"{physics.rpms} rpm, gear {physics.gear}",
+                                flush=True,
+                            )
+                            last_status = now
+
+                        time.sleep(max(0.0, interval - (time.monotonic() - started_at)))
+            except FileNotFoundError:
+                print(
+                    "Assetto Corsa shared memory is not available; "
+                    "waiting for an active driving session...",
+                    flush=True,
+                )
+                time.sleep(1.0)
+            except KeyboardInterrupt:
+                print("\nStopped sending telemetry.")
+                return
+
+
+if __name__ == "__main__":
+    main()
