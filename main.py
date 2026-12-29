@@ -8,6 +8,7 @@ import json
 import math
 import re
 import socket
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,8 @@ DEFAULT_PORT = 20777
 MAX_DATAGRAM_SIZE = 65_535
 PREVIEW_BYTES = 48
 RECORD_DIRECTORY = Path(__file__).resolve().parent / "record"
+MIN_VALID_LAP_TIME_MS = 15_000
+MIN_LAP_POSITION_SPAN = 0.8
 
 
 def format_packet(packet: bytes) -> str:
@@ -50,8 +53,15 @@ def parse_lap_time(value: Any) -> int | None:
     """Convert an AC millisecond time to an optional positive integer."""
     try:
         if isinstance(value, str) and ":" in value:
-            minutes, seconds = value.strip().split(":", maxsplit=1)
-            milliseconds = round((int(minutes) * 60 + float(seconds)) * 1000)
+            parts = value.strip().split(":")
+            if len(parts) == 3:
+                minutes, seconds, millis = (int(part) for part in parts)
+                milliseconds = (minutes * 60 + seconds) * 1000 + millis
+            elif len(parts) == 2:
+                minutes, seconds = parts
+                milliseconds = round((int(minutes) * 60 + float(seconds)) * 1000)
+            else:
+                return None
         else:
             milliseconds = int(value)
     except (TypeError, ValueError, OverflowError):
@@ -68,6 +78,23 @@ def format_lap_time(milliseconds: int | None) -> str:
     return f"{minutes}:{seconds:02d}.{millis:03d}"
 
 
+def is_new_last_lap_time(
+    last_time: int | None,
+    previous_last_time: int | None,
+    current_time_before_wrap: int | None,
+) -> bool:
+    """Recognize an updated last-lap field without accepting stale reset data."""
+    if last_time is None or last_time == previous_last_time:
+        return False
+    if previous_last_time is not None:
+        return True
+    return (
+        current_time_before_wrap is not None
+        and current_time_before_wrap >= MIN_VALID_LAP_TIME_MS
+        and abs(last_time - current_time_before_wrap) <= 3_000
+    )
+
+
 def safe_name(value: str) -> str:
     """Make a car or track identifier safe for a filename."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip()).strip("._")
@@ -78,6 +105,16 @@ def safe_name(value: str) -> str:
 class LapRecord:
     lap_time_ms: int | None
     telemetry: list[dict[str, Any]]
+
+
+@dataclass
+class PendingLap:
+    telemetry: list[dict[str, Any]]
+    started: bool
+    counter_at_start: int | None
+    last_time_before_wrap: int | None
+    current_time_before_wrap: int | None
+    expires_at: float
 
 
 class BestLapStore:
@@ -110,6 +147,21 @@ class BestLapStore:
                         }
                         for row in rows
                     ]
+                    positions = self._positions(telemetry)
+                    if (
+                        best_time is None
+                        or best_time < MIN_VALID_LAP_TIME_MS
+                        or len(positions) < 2
+                        or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN
+                    ):
+                        print(
+                            f"Best time loaded from {path}, but its telemetry trace "
+                            f"has only {len(positions)} position samples or incomplete "
+                            "lap coverage. It cannot be plotted until matching or "
+                            "faster telemetry is recorded.",
+                            flush=True,
+                        )
+                        telemetry = []
                     record = LapRecord(best_time, telemetry)
             except (OSError, csv.Error):
                 record = None
@@ -125,13 +177,20 @@ class BestLapStore:
     ) -> tuple[LapRecord | None, Path | None]:
         """Save all samples if this completed lap beats the stored best."""
         previous_best = self.best_lap(car, track)
-        if (
-            previous_best is not None
-            and previous_best.lap_time_ms is not None
-            and lap_time >= previous_best.lap_time_ms
-        ):
+        if lap_time < MIN_VALID_LAP_TIME_MS:
             return previous_best, None
-        if not telemetry:
+        previous_time = previous_best.lap_time_ms if previous_best else None
+        faster = previous_time is None or lap_time < previous_time
+        backfill_missing_trace = (
+            previous_best is not None
+            and not previous_best.telemetry
+            and previous_time is not None
+            and lap_time <= previous_time
+        )
+        if not faster and not backfill_missing_trace:
+            return previous_best, None
+        positions = self._positions(telemetry)
+        if len(positions) < 2 or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN:
             return previous_best, None
 
         path = self.path_for(car, track)
@@ -148,9 +207,22 @@ class BestLapStore:
                     {"completed_lap_time_ms": lap_time, **sample}
                 )
 
-        best_record = LapRecord(lap_time, [dict(sample) for sample in telemetry])
+        record_time = lap_time if faster else previous_time
+        best_record = LapRecord(record_time, [dict(sample) for sample in telemetry])
         self.records[(car, track)] = best_record
         return best_record, path
+
+    @staticmethod
+    def _positions(telemetry: list[dict[str, Any]]) -> list[float]:
+        positions: list[float] = []
+        for sample in telemetry:
+            try:
+                position = float(sample["car_position"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(position):
+                positions.append(position)
+        return positions
 
 
 class LapSamples:
@@ -162,12 +234,12 @@ class LapSamples:
         self.best_lap: LapRecord | None = None
         self.last_position: float | None = None
         self.completed_laps: int | None = None
+        self.lap_counter_at_start: int | None = None
         self.current_lap_time: int | None = None
         self.last_lap_time: int | None = None
+        self.observed_last_lap_time: int | None = None
+        self.pending_lap: PendingLap | None = None
         self.lap_started = False
-        self.pending_position_wrap = False
-        self.pending_telemetry: list[dict[str, Any]] | None = None
-        self.pending_lap_started = False
         self.car = ""
         self.track = ""
 
@@ -181,13 +253,18 @@ class LapSamples:
         """Keep a completed lap and save it if it is a new best."""
         rows = self.current_telemetry if telemetry is None else telemetry
         started = self.lap_started if lap_started is None else lap_started
-        if not started or not rows:
+        positions = store._positions(rows)
+        if (
+            not started
+            or lap_time is None
+            or lap_time < MIN_VALID_LAP_TIME_MS
+            or len(positions) < 2
+            or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN
+        ):
             return
 
-        record = LapRecord(lap_time, [dict(row) for row in rows])
-        self.last_lap = record
-        if lap_time is None:
-            return
+        self.last_lap = LapRecord(lap_time, [dict(row) for row in rows])
+        self.last_lap_time = lap_time
 
         self.best_lap, saved_path = store.save_if_better(
             self.car,
@@ -220,100 +297,155 @@ class LapSamples:
         if not 0.0 <= position <= 1.0 or speed < 0.0:
             return False
 
-        car = str(value.get("car", self.car))
-        track = str(value.get("track", self.track))
-        if self.car and (car != self.car or track != self.track):
-            self.current_telemetry.clear()
-            self.last_lap = None
-            self.pending_telemetry = None
-            self.pending_lap_started = False
-            self.pending_position_wrap = False
-            self.lap_started = False
-            self.last_position = None
-            self.completed_laps = None
-        self.car = car
-        self.track = track
-        self.best_lap = store.best_lap(self.car, self.track)
-        self.current_lap_time = (
-            parse_lap_time(value.get("current_lap_time"))
-            or parse_lap_time(value.get("current_lap_time_text"))
-        )
-        self.last_lap_time = (
-            parse_lap_time(value.get("last_lap_time"))
-            or parse_lap_time(value.get("last_lap_time_text"))
-        )
-
         lap_value = value.get("completed_laps")
         try:
             completed_laps = int(lap_value) if lap_value is not None else None
         except (TypeError, ValueError, OverflowError):
             completed_laps = None
 
-        wrapped = (
-            self.last_position is not None
-            and self.last_position > 0.5
-            and position < 0.2
+        car = str(value.get("car", self.car))
+        track = str(value.get("track", self.track))
+        if self.car and (car != self.car or track != self.track):
+            self.current_telemetry.clear()
+            self.last_lap = None
+            self.lap_started = False
+            self.last_position = None
+            self.completed_laps = None
+            self.lap_counter_at_start = None
+            self.pending_lap = None
+            self.last_lap_time = None
+            self.observed_last_lap_time = None
+        self.car = car
+        self.track = track
+        self.best_lap = store.best_lap(self.car, self.track)
+
+        previous_current_lap_time = self.current_lap_time
+        previous_observed_last_time = self.observed_last_lap_time
+        self.current_lap_time = (
+            parse_lap_time(value.get("current_lap_time"))
+            or parse_lap_time(value.get("current_lap_time_text"))
         )
-        counter_changed = (
+        observed_last_time = (
+            parse_lap_time(value.get("last_lap_time"))
+            or parse_lap_time(value.get("last_lap_time_text"))
+        )
+        self.observed_last_lap_time = observed_last_time
+        if (
+            self.last_lap_time is None
+            and observed_last_time is not None
+            and observed_last_time >= MIN_VALID_LAP_TIME_MS
+        ):
+            self.last_lap_time = observed_last_time
+
+        def append_sample() -> None:
+            sample = {
+                "received_at_utc": datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ),
+                **value,
+            }
+            self.current_telemetry.append(sample)
+            if position <= 0.05:
+                self.lap_started = True
+
+        # AC lowers completed_laps when a session is restarted. Discard the
+        # in-progress trace and seed a fresh buffer without touching valid laps.
+        if (
             self.completed_laps is not None
             and completed_laps is not None
-            and completed_laps != self.completed_laps
-        )
-
-        if (
-            counter_changed
-            and not wrapped
-            and position > 0.5
-            and not self.pending_position_wrap
+            and completed_laps < self.completed_laps
         ):
-            # Keep finished-lap rows until the position wraps, since AC may
-            # publish the new last-lap time on that next packet.
-            self.pending_telemetry = self.current_telemetry
-            self.pending_lap_started = self.lap_started
+            self.current_telemetry.clear()
+            self.pending_lap = None
+            self.lap_started = False
+            self.completed_laps = completed_laps
+            self.lap_counter_at_start = completed_laps
+            self.last_position = position
+            append_sample()
+            return True
+
+        if self.completed_laps is None and completed_laps is not None:
+            self.completed_laps = completed_laps
+        if self.lap_counter_at_start is None:
+            self.lap_counter_at_start = completed_laps
+
+        # A normalized wrap starts a completion candidate. Confirm it with AC's
+        # lap counter or last-lap time before promoting it to last/best.
+        if self.pending_lap is not None:
+            pending = self.pending_lap
+            counter_confirms = (
+                completed_laps is not None
+                and pending.counter_at_start is not None
+                and completed_laps > pending.counter_at_start
+            )
+            last_time_confirms = is_new_last_lap_time(
+                observed_last_time,
+                pending.last_time_before_wrap,
+                pending.current_time_before_wrap,
+            )
+            if counter_confirms or last_time_confirms:
+                completed_time = (
+                    observed_last_time
+                    if last_time_confirms
+                    else pending.current_time_before_wrap or observed_last_time
+                )
+                self._finish_lap(
+                    completed_time,
+                    store,
+                    pending.telemetry,
+                    pending.started,
+                )
+                self.pending_lap = None
+                if completed_laps is not None:
+                    self.lap_counter_at_start = completed_laps
+            elif time.monotonic() >= pending.expires_at:
+                self.pending_lap = None
+
+        wrapped = (
+            self.last_position is not None
+            and self.last_position - position > 0.5
+        )
+        if wrapped:
+            candidate = PendingLap(
+                telemetry=self.current_telemetry,
+                started=self.lap_started,
+                counter_at_start=self.lap_counter_at_start,
+                last_time_before_wrap=previous_observed_last_time,
+                current_time_before_wrap=previous_current_lap_time,
+                expires_at=time.monotonic() + 0.75,
+            )
             self.current_telemetry = []
             self.lap_started = False
-            self.pending_position_wrap = True
-            self.last_position = position
-            if completed_laps is not None:
-                self.completed_laps = completed_laps
-            return True
-
-        if self.pending_position_wrap and not wrapped:
-            self.last_position = position
-            if completed_laps is not None:
-                self.completed_laps = completed_laps
-            return True
-
-        if wrapped and self.pending_position_wrap:
-            self._finish_lap(
-                self.last_lap_time,
-                store,
-                self.pending_telemetry or [],
-                self.pending_lap_started,
+            counter_confirms = (
+                completed_laps is not None
+                and candidate.counter_at_start is not None
+                and completed_laps > candidate.counter_at_start
             )
-            self.pending_telemetry = None
-            self.pending_lap_started = False
-            self.current_telemetry.clear()
-            self.lap_started = False
-            self.pending_position_wrap = False
-        elif counter_changed or wrapped:
-            self._finish_lap(self.last_lap_time, store)
-            self.current_telemetry.clear()
-            self.lap_started = False
+            last_time_confirms = is_new_last_lap_time(
+                observed_last_time,
+                previous_observed_last_time,
+                previous_current_lap_time,
+            )
+            if counter_confirms or last_time_confirms:
+                completed_time = (
+                    observed_last_time
+                    if last_time_confirms
+                    else previous_current_lap_time or observed_last_time
+                )
+                self._finish_lap(
+                    completed_time,
+                    store,
+                    candidate.telemetry,
+                    candidate.started,
+                )
+            else:
+                self.pending_lap = candidate
+            self.lap_counter_at_start = completed_laps
 
         self.last_position = position
         if completed_laps is not None:
             self.completed_laps = completed_laps
-
-        sample = {
-            "received_at_utc": datetime.now(timezone.utc).isoformat(
-                timespec="milliseconds"
-            ),
-            **value,
-        }
-        self.current_telemetry.append(sample)
-        if position <= 0.05:
-            self.lap_started = True
+        append_sample()
         return True
 
 
@@ -410,17 +542,22 @@ def plot_live(host: str, port: int) -> None:
         brake_lines: dict[str, Any] = {}
         gear_lines: dict[str, Any] = {}
         for label, color, linestyle in lap_styles:
+            marker = "." if label == "Current" else None
             (speed_lines[label],) = speed_axis.plot(
-                [], [], color=color, linestyle=linestyle, label=label
+                [], [], color=color, linestyle=linestyle, marker=marker,
+                markersize=2.5, label=label
             )
             (throttle_lines[label],) = controls_axis.plot(
-                [], [], color=color, linestyle="-", label=f"{label} throttle"
+                [], [], color=color, linestyle="-", marker=marker,
+                markersize=2.5, label=f"{label} throttle"
             )
             (brake_lines[label],) = controls_axis.plot(
-                [], [], color=color, linestyle="--", label=f"{label} brake"
+                [], [], color=color, linestyle="--", marker=marker,
+                markersize=2.5, label=f"{label} brake"
             )
             (gear_lines[label],) = gear_axis.plot(
-                [], [], color=color, linestyle=linestyle, drawstyle="steps-post", label=label
+                [], [], color=color, linestyle=linestyle, marker=marker,
+                markersize=2.5, drawstyle="steps-post", label=label
             )
 
         for axis in (speed_axis, controls_axis, gear_axis):
@@ -500,10 +637,15 @@ def plot_live(host: str, port: int) -> None:
             if last_time is None and samples.last_lap is not None:
                 last_time = samples.last_lap.lap_time_ms
             best_time = samples.best_lap.lap_time_ms if samples.best_lap else None
+            best_trace_note = (
+                " (trace unavailable)"
+                if samples.best_lap is not None and not samples.best_lap.telemetry
+                else ""
+            )
             lap_times.set_text(
                 f"Last: {format_lap_time(last_time)}  |  "
                 f"Current: {format_lap_time(samples.current_lap_time)}  |  "
-                f"Best: {format_lap_time(best_time)}"
+                f"Best: {format_lap_time(best_time)}{best_trace_note}"
             )
             return tuple(artists)
 
@@ -516,7 +658,6 @@ def plot_live(host: str, port: int) -> None:
         )
         # Keep a reference for Matplotlib's animation lifetime.
         _animation = animation
-        plt.tight_layout()
         plt.show()
 
 
