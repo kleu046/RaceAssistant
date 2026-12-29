@@ -41,16 +41,19 @@ def make_payload(static: object, physics: object, graphics: object) -> dict[str,
         "car": static.car_model,
         "track": static.track,
         "car_position": graphics.normalized_car_position,
+        "completed_laps": graphics.completed_laps,
         "current_lap_time": graphics.i_current_time,
+        "current_lap_time_text": graphics.current_time,
         "last_lap_time": graphics.i_last_time,
+        "last_lap_time_text": graphics.last_time,
         "speed_kmh": physics.speed_kmh,
         # "rpm": physics.rpms,
         "gear": physics.gear,
         "throttle": physics.gas,
         "brake": physics.brake,
-        # "clutch": physics.clutch,
-        # "steer": physics.steer_angle,
-        # "fuel": physics.fuel,
+        "clutch": physics.clutch,
+        "steer": physics.steer_angle,
+        "fuel": physics.fuel,
     }
 
 
@@ -67,7 +70,7 @@ def report_status(physics: object, last_status: float) -> float:
     return last_status
 
 
-def main(report_status=False) -> None:
+def main(show_status: bool = False) -> None:
     args = parse_args()
     destination = (args.target_ip, args.port)
     interval = 1.0 / args.rate
@@ -89,7 +92,7 @@ def main(report_status=False) -> None:
                         ).encode("utf-8")
                         sock.sendto(payload, destination)
 
-                        if report_status:
+                        if show_status:
                             last_status = report_status(physics, last_status)
 
                         time.sleep(max(0.0, interval - (time.monotonic() - started_at)))
@@ -106,4 +109,4 @@ def main(report_status=False) -> None:
 
 
 if __name__ == "__main__":
-    main(report_status=False)
+    main(show_status=False)

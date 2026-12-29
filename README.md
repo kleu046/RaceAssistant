@@ -7,11 +7,15 @@ running; its UDP Relay plugin is not needed for this path.
 
 ## 1. Start the receiver
 
-On the receiving computer, run:
+On the receiving computer, install the project dependencies and run the live
+plot:
 
 ```sh
-python main.py --host 0.0.0.0 --port 20777
+uv sync
+uv run python main.py --host 0.0.0.0 --port 20777
 ```
+
+Use `--diagnostic` instead of the default graph to print received packets.
 
 `0.0.0.0` listens on all local IPv4 interfaces. Allow inbound UDP port `20777`
 in the receiver computer's firewall.
@@ -33,14 +37,20 @@ py sender.py --target-ip 192.168.4.40 --port 20777
 ```
 
 The sender transmits at 20 packets per second by default. Change the rate with
-`--rate`, for example `--rate 30`. The sender terminal reports when it can read
-AC shared memory and periodically prints the current speed, RPM, and gear.
+`--rate`, for example `--rate 30`. The sender terminal reports when it connects
+to AC shared memory.
 
 ## Packet format
 
 The sender emits one UTF-8 JSON object per UDP datagram with `car`, `track`,
-`car_position`, `current_lap_time`, `last_lap_time`, `speed_kmh`, `gear`,
-`throttle`, and `brake`. The lap times are the integer millisecond values from
-Assetto Corsa shared memory. The receiver prints each object. For another
-simulator or a different set of fields, update the sender's `make_payload`
-function.
+`car_position` (normalized 0–1), `completed_laps`, `current_lap_time` (integer
+milliseconds), `current_lap_time_text`, `last_lap_time` (integer milliseconds),
+`last_lap_time_text`, `speed_kmh`, `rpm`, `gear`, `throttle`, `brake`, `clutch`,
+`steer`, and `fuel`. The receiver shows separate charts for speed, throttle and
+brake, and gear. Each chart overlays current, last completed, and best laps
+against normalized lap position; the best lap is loaded from disk and current
+and last laps are kept in memory. Lap time readouts show current, last, and
+best. When a completed lap beats the stored best, its telemetry is written to
+`record/<car>__<track>_best.csv`, replacing the previous best for that
+combination. For another simulator or different fields, update the sender's
+`make_payload` function.
