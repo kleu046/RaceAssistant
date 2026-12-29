@@ -6,5 +6,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "matplotlib>=3.9",
+    "ollama>=0.6.5",
     "py-assettocorsa>=0.1.4",
 ]

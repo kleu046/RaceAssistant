@@ -6,15 +6,18 @@ import argparse
 import csv
 import json
 import math
+import queue
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import matplotlib.pyplot as plt
+import ollama
 from matplotlib.animation import FuncAnimation
 
 
@@ -25,6 +28,7 @@ PREVIEW_BYTES = 48
 RECORD_DIRECTORY = Path(__file__).resolve().parent / "record"
 MIN_VALID_LAP_TIME_MS = 15_000
 MIN_LAP_POSITION_SPAN = 0.8
+RACE_ENGINEER_MODEL = "qwen3.5:4b"
 
 
 def format_packet(packet: bytes) -> str:
@@ -175,19 +179,13 @@ class BestLapStore:
         lap_time: int,
         telemetry: list[dict[str, Any]],
     ) -> tuple[LapRecord | None, Path | None]:
-        """Save all samples if this completed lap beats the stored best."""
+        """Save all samples only when this valid lap beats the stored best."""
         previous_best = self.best_lap(car, track)
         if lap_time < MIN_VALID_LAP_TIME_MS:
             return previous_best, None
         previous_time = previous_best.lap_time_ms if previous_best else None
         faster = previous_time is None or lap_time < previous_time
-        backfill_missing_trace = (
-            previous_best is not None
-            and not previous_best.telemetry
-            and previous_time is not None
-            and lap_time <= previous_time
-        )
-        if not faster and not backfill_missing_trace:
+        if not faster:
             return previous_best, None
         positions = self._positions(telemetry)
         if len(positions) < 2 or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN:
@@ -207,8 +205,7 @@ class BestLapStore:
                     {"completed_lap_time_ms": lap_time, **sample}
                 )
 
-        record_time = lap_time if faster else previous_time
-        best_record = LapRecord(record_time, [dict(sample) for sample in telemetry])
+        best_record = LapRecord(lap_time, [dict(sample) for sample in telemetry])
         self.records[(car, track)] = best_record
         return best_record, path
 
@@ -228,7 +225,11 @@ class BestLapStore:
 class LapSamples:
     """Current and last lap samples plus the loaded best lap."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        on_valid_lap: Callable[[str, str, LapRecord, LapRecord | None], None]
+        | None = None,
+    ) -> None:
         self.current_telemetry: list[dict[str, Any]] = []
         self.last_lap: LapRecord | None = None
         self.best_lap: LapRecord | None = None
@@ -242,6 +243,7 @@ class LapSamples:
         self.lap_started = False
         self.car = ""
         self.track = ""
+        self.on_valid_lap = on_valid_lap
 
     def _finish_lap(
         self,
@@ -276,6 +278,13 @@ class LapSamples:
             print(
                 f"New best lap: {format_lap_time(lap_time)}; saved {saved_path}",
                 flush=True,
+            )
+        if self.on_valid_lap is not None:
+            self.on_valid_lap(
+                self.car,
+                self.track,
+                self.last_lap,
+                self.best_lap,
             )
 
     def add_packet(self, packet: bytes, store: BestLapStore) -> bool:
@@ -449,6 +458,216 @@ class LapSamples:
         return True
 
 
+def summarize_lap_for_engineer(
+    telemetry: list[dict[str, Any]],
+    bin_count: int = 50,
+) -> list[dict[str, Any]]:
+    """Reduce a completed telemetry trace to small normalized-position bins."""
+    buckets: list[dict[str, list[float]]] = [dict() for _ in range(bin_count)]
+    for sample in telemetry:
+        try:
+            position = float(sample["car_position"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(position) or not 0.0 <= position <= 1.0:
+            continue
+        index = min(bin_count - 1, int(position * bin_count))
+        bucket = buckets[index]
+        for field in ("speed_kmh", "throttle", "brake", "steer"):
+            try:
+                number = float(sample[field])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(number):
+                bucket.setdefault(field, []).append(number)
+
+        lap_time = parse_lap_time(
+            sample.get("current_lap_time")
+            or sample.get("current_lap_time_text")
+        )
+        if lap_time is not None:
+            bucket.setdefault("lap_time_ms", []).append(float(lap_time))
+        try:
+            gear = float(sample["gear"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(gear):
+            # AC encodes reverse=0, neutral=1, first=2.
+            bucket.setdefault("gear", []).append(gear - 1)
+
+    summarized: list[dict[str, Any]] = []
+    for index, bucket in enumerate(buckets):
+        if not bucket:
+            continue
+        row: dict[str, Any] = {
+            "position": f"{index / bin_count:.2f}-{(index + 1) / bin_count:.2f}"
+        }
+        for field, values in bucket.items():
+            if field == "gear":
+                row["gear_mode"] = max(set(values), key=values.count)
+            else:
+                row[f"{field}_mean"] = round(sum(values) / len(values), 1)
+        if bucket.get("throttle"):
+            values = bucket["throttle"]
+            row["full_throttle_pct"] = round(
+                sum(value >= 0.95 for value in values) * 100 / len(values)
+            )
+        if bucket.get("brake"):
+            values = bucket["brake"]
+            row["braking_pct"] = round(
+                sum(value > 0.05 for value in values) * 100 / len(values)
+            )
+        summarized.append(row)
+    return summarized
+
+
+def race_engineer_payload(
+    car: str,
+    track: str,
+    last_lap: LapRecord,
+    best_lap: LapRecord | None,
+) -> dict[str, Any]:
+    """Build a compact last-versus-best comparison for the local model."""
+    last_trace = summarize_lap_for_engineer(last_lap.telemetry)
+    best_trace = (
+        summarize_lap_for_engineer(best_lap.telemetry)
+        if best_lap is not None and best_lap.telemetry
+        else []
+    )
+    if best_trace:
+        best_by_position = {row["position"]: row for row in best_trace}
+        for row in last_trace:
+            best_row = best_by_position.get(row["position"])
+            last_time = row.get("lap_time_ms_mean")
+            best_time = best_row.get("lap_time_ms_mean") if best_row else None
+            if last_time is not None and best_time is not None:
+                row["elapsed_delta_vs_best_ms"] = round(last_time - best_time)
+    return {
+        "car": car,
+        "track": track,
+        "last_lap_time_ms": last_lap.lap_time_ms,
+        "best_lap_time_ms": best_lap.lap_time_ms if best_lap else None,
+        "best_trace_available": bool(best_trace),
+        "bin_width": round(1 / 50, 2),
+        "last_lap": last_trace,
+        "best_lap": best_trace,
+    }
+
+
+class LocalRaceEngineer:
+    """Ask local Ollama for one concise insight after each valid lap."""
+
+    def __init__(self) -> None:
+        self.requests: queue.Queue[
+            tuple[str, str, LapRecord, LapRecord | None]
+        ] = queue.Queue()
+        worker = threading.Thread(target=self._work, daemon=True)
+        worker.start()
+
+    def submit(
+        self,
+        car: str,
+        track: str,
+        last_lap: LapRecord,
+        best_lap: LapRecord | None,
+    ) -> None:
+        """Queue one completed-lap analysis without blocking the plot loop."""
+        self.requests.put((car, track, last_lap, best_lap))
+        print(
+            "Race engineer: analyzing the completed lap for "
+            f"{car} at {track} ({format_lap_time(last_lap.lap_time_ms)})...",
+            flush=True,
+        )
+
+    def _work(self) -> None:
+        while True:
+            car, track, last_lap, best_lap = self.requests.get()
+            try:
+                payload = race_engineer_payload(car, track, last_lap, best_lap)
+                feedback = self._analyze(payload)
+                print(feedback, flush=True)
+            except Exception as error:
+                print(f"Race engineer error: {error}", flush=True)
+            finally:
+                self.requests.task_done()
+
+    @staticmethod
+    def _analyze(payload: dict[str, Any]) -> str:
+        system_prompt = (
+            "You are a thoughtful sim-racing race engineer. Compare the driver's "
+            "last completed lap with their best lap for this exact car and track. "
+            "Use lap time, elapsed delta by normalized position, speed, throttle, "
+            "brake, gear, and steering evidence. Reason carefully, but do not show "
+            "private chain-of-thought. Give just the single most useful, testable "
+            "focus for the lap that has just started. Name the location by track "
+            "turn number (for example, Turn 4 or T4) when the track and telemetry "
+            "support that mapping. Never output normalized-position decimals. If "
+            "you cannot confidently map it to a turn, describe the braking or "
+            "acceleration zone without guessing a number. Give the telemetry "
+            "evidence and one specific experiment. Do not "
+            "invent corner names, braking markers, track layout, or guaranteed gains. "
+            "Only claim time loss where the elapsed delta supports it. Identical "
+            "traces or a 0 ms delta mean no measured loss, not proof of optimal "
+            "driving. Do not label a gear or line optimal from these signals alone. "
+            "If the best trace is unavailable, say so briefly and keep the advice "
+            "cautious. Return JSON with string fields: location, evidence, experiment."
+        )
+        try:
+            response = ollama.chat(
+                model=RACE_ENGINEER_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": json.dumps(payload, separators=(",", ":")),
+                    },
+                ],
+                stream=False,
+                format="json",
+                think=False,
+                options={"temperature": 0.2},
+                keep_alive="10m",
+            )
+        except ollama.ResponseError as error:
+            return (
+                f"Race engineer Ollama error ({error.status_code}): {error.error}"
+            )
+        except ConnectionError as error:
+            return f"Race engineer could not connect to local Ollama: {error}"
+
+        content = response.message.content.strip()
+        prefix = (
+            f"Race engineer | {payload['car']} — {payload['track']} | "
+            f"Last {format_lap_time(payload['last_lap_time_ms'])}"
+        )
+        if not content:
+            return f"{prefix}\nQwen returned no final answer."
+        try:
+            advice = json.loads(content)
+        except json.JSONDecodeError:
+            return f"{prefix}\n{content}"
+        if not isinstance(advice, dict):
+            return f"{prefix}\nQwen returned an unexpected response format: {content}"
+        location = (
+            advice.get("location")
+            or advice.get("turn")
+            or advice.get("position")
+            or advice.get("position_range")
+            or "location unclear"
+        )
+        evidence = (
+            advice.get("evidence")
+            or advice.get("observation")
+            or "No telemetry evidence returned."
+        )
+        experiment = (
+            advice.get("experiment")
+            or advice.get("recommendation")
+            or "Review the traces before changing technique."
+        )
+        return f"{prefix}\nFocus {location}: {evidence} Try: {experiment}"
+
+
 def receive(host: str, port: int) -> None:
     """Listen for datagrams and print them for diagnostics."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -495,14 +714,15 @@ def telemetry_series(
 
 def plot_live(host: str, port: int) -> None:
     """Plot speed, throttle/brake, and gear for current, last, and best laps."""
-    samples = LapSamples()
     store = BestLapStore()
+    coach = LocalRaceEngineer()
+    samples = LapSamples(on_valid_lap=coach.submit)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind((host, port))
         sock.setblocking(False)
         print(f"Plotting live telemetry on {host}:{port} (close the window to stop)")
 
-        figure = plt.figure(figsize=(11, 9))
+        figure = plt.figure(figsize=(14, 10.5))
         grid = figure.add_gridspec(
             4,
             1,
@@ -545,19 +765,19 @@ def plot_live(host: str, port: int) -> None:
             marker = "." if label == "Current" else None
             (speed_lines[label],) = speed_axis.plot(
                 [], [], color=color, linestyle=linestyle, marker=marker,
-                markersize=2.5, label=label
+                linewidth=0.75, markersize=2.5, label=label
             )
             (throttle_lines[label],) = controls_axis.plot(
                 [], [], color=color, linestyle="-", marker=marker,
-                markersize=2.5, label=f"{label} throttle"
+                linewidth=0.75, markersize=2.5, label=f"{label} throttle"
             )
             (brake_lines[label],) = controls_axis.plot(
                 [], [], color=color, linestyle="--", marker=marker,
-                markersize=2.5, label=f"{label} brake"
+                linewidth=0.75, markersize=2.5, label=f"{label} brake"
             )
             (gear_lines[label],) = gear_axis.plot(
                 [], [], color=color, linestyle=linestyle, marker=marker,
-                markersize=2.5, drawstyle="steps-post", label=label
+                linewidth=0.75, markersize=2.5, drawstyle="steps-post", label=label
             )
 
         for axis in (speed_axis, controls_axis, gear_axis):
