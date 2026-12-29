@@ -1,14 +1,14 @@
 version = 1
-revision = 2
+revision = 5
 requires-python = ">=3.12"
 
 [[package]]
 name = "py-assettocorsa"
 version = "0.1.4"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/8c/6b/b1b1d158170dad24cf1c7babbca5c2ac304f625695ea847dc4ad34f41080/py_assettocorsa-0.1.4.tar.gz", hash = "sha256:2ce7191e7090a6b019df92de0e0515f4a2e8ac86487d5c1810def975ac87b2f6", size = 10237, upload_time = "2026-11-19T19:49:05.709Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/6b/b1b1d158170dad24cf1c7babbca5c2ac304f625695ea847dc4ad34f41080/py_assettocorsa-0.1.4.tar.gz", hash = "sha256:2ce7191e7090a6b019df92de0e0515f4a2e8ac86487d5c1810def975ac87b2f6", size = 10237, upload-time = "2026-11-19T19:49:05.709Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a6/4a/23080d3790f76dd9bef5c7b3cda946d9bd5e0998c2e78f9872f60bf8e257/py_assettocorsa-0.1.4-py3-none-any.whl", hash = "sha256:3f4a69b6e13227adf4b40d96b64574f5041726fb9ba63c5359d2b81063e5fa41", size = 9176, upload_time = "2026-11-19T19:49:04.576Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/4a/23080d3790f76dd9bef5c7b3cda946d9bd5e0998c2e78f9872f60bf8e257/py_assettocorsa-0.1.4-py3-none-any.whl", hash = "sha256:3f4a69b6e13227adf4b40d96b64574f5041726fb9ba63c5359d2b81063e5fa41", size = 9176, upload-time = "2026-11-19T19:49:04.576Z" },
 ]
 
 [[package]]

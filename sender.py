@@ -34,20 +34,22 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def make_payload(static: object, physics: object) -> dict[str, object]:
+def make_payload(static: object, physics: object, graphics: object) -> dict[str, object]:
     """Select useful fields from the AC shared-memory snapshot."""
     return {
-        "game": "assetto_corsa",
+        # "game": "assetto_corsa",
         "car": static.car_model,
         "track": static.track,
+        "car_position": graphics.normalized_car_position,
+        "last_lap_time": graphics.i_last_time,
         "speed_kmh": physics.speed_kmh,
-        "rpm": physics.rpms,
+        # "rpm": physics.rpms,
         "gear": physics.gear,
         "throttle": physics.gas,
         "brake": physics.brake,
-        "clutch": physics.clutch,
-        "steer": physics.steer_angle,
-        "fuel": physics.fuel,
+        # "clutch": physics.clutch,
+        # "steer": physics.steer_angle,
+        # "fuel": physics.fuel,
     }
 
 
@@ -66,9 +68,9 @@ def main() -> None:
                     print("Connected to Assetto Corsa shared memory.")
                     while True:
                         started_at = time.monotonic()
-                        static, physics, _graphics = memory.read_snapshot()
+                        static, physics, graphics = memory.read_snapshot()
                         payload = json.dumps(
-                            make_payload(static, physics),
+                            make_payload(static, physics, graphics),
                             separators=(",", ":"),
                         ).encode("utf-8")
                         sock.sendto(payload, destination)
