@@ -75,14 +75,14 @@ def main() -> None:
                         ).encode("utf-8")
                         sock.sendto(payload, destination)
 
-                        now = time.monotonic()
+                        '''now = time.monotonic()
                         if now - last_status >= 2.0:
                             print(
                                 f"Sent: {physics.speed_kmh:.1f} km/h, "
                                 f"{physics.rpms} rpm, gear {physics.gear}",
                                 flush=True,
                             )
-                            last_status = now
+                            last_status = now'''
 
                         time.sleep(max(0.0, interval - (time.monotonic() - started_at)))
             except FileNotFoundError:
