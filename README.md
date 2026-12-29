@@ -39,6 +39,8 @@ AC shared memory and periodically prints the current speed, RPM, and gear.
 ## Packet format
 
 The sender emits one UTF-8 JSON object per UDP datagram with `car`, `track`,
-`speed_kmh`, `rpm`, `gear`, `throttle`, `brake`, `clutch`, `steer`, and `fuel`
-fields. The receiver prints each object. For another simulator or a different
-set of fields, update the sender's `make_payload` function.
+`car_position`, `current_lap_time`, `last_lap_time`, `speed_kmh`, `gear`,
+`throttle`, and `brake`. The lap times are the integer millisecond values from
+Assetto Corsa shared memory. The receiver prints each object. For another
+simulator or a different set of fields, update the sender's `make_payload`
+function.

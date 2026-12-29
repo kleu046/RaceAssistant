@@ -41,6 +41,7 @@ def make_payload(static: object, physics: object, graphics: object) -> dict[str,
         "car": static.car_model,
         "track": static.track,
         "car_position": graphics.normalized_car_position,
+        "current_lap_time": graphics.i_current_time,
         "last_lap_time": graphics.i_last_time,
         "speed_kmh": physics.speed_kmh,
         # "rpm": physics.rpms,
@@ -53,7 +54,20 @@ def make_payload(static: object, physics: object, graphics: object) -> dict[str,
     }
 
 
-def main() -> None:
+def report_status(physics: object, last_status: float) -> float:
+    """Print a short telemetry status every two seconds."""
+    now = time.monotonic()
+    if now - last_status >= 2.0:
+        print(
+            f"Sent: {physics.speed_kmh:.1f} km/h, "
+            f"{physics.rpms} rpm, gear {physics.gear}",
+            flush=True,
+        )
+        return now
+    return last_status
+
+
+def main(report_status=False) -> None:
     args = parse_args()
     destination = (args.target_ip, args.port)
     interval = 1.0 / args.rate
@@ -75,14 +89,8 @@ def main() -> None:
                         ).encode("utf-8")
                         sock.sendto(payload, destination)
 
-                        '''now = time.monotonic()
-                        if now - last_status >= 2.0:
-                            print(
-                                f"Sent: {physics.speed_kmh:.1f} km/h, "
-                                f"{physics.rpms} rpm, gear {physics.gear}",
-                                flush=True,
-                            )
-                            last_status = now'''
+                        if report_status:
+                            last_status = report_status(physics, last_status)
 
                         time.sleep(max(0.0, interval - (time.monotonic() - started_at)))
             except FileNotFoundError:
@@ -98,4 +106,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(report_status=False)
