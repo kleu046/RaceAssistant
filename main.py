@@ -370,14 +370,24 @@ def plot_live(host: str, port: int) -> None:
         sock.setblocking(False)
         print(f"Plotting live telemetry on {host}:{port} (close the window to stop)")
 
-        figure, (speed_axis, controls_axis, gear_axis) = plt.subplots(
-            3,
+        figure = plt.figure(figsize=(11, 9))
+        grid = figure.add_gridspec(
+            4,
             1,
-            sharex=True,
-            figsize=(11, 9),
+            height_ratios=[0.28, 1, 1, 1],
+            hspace=0.48,
         )
-        title = figure.text(0.08, 0.96, "Waiting for telemetry", fontsize=12)
-        lap_times = figure.text(0.08, 0.93, "", fontsize=11)
+        header_axis = figure.add_subplot(grid[0])
+        speed_axis = figure.add_subplot(grid[1])
+        controls_axis = figure.add_subplot(grid[2], sharex=speed_axis)
+        gear_axis = figure.add_subplot(grid[3], sharex=speed_axis)
+        header_axis.set_axis_off()
+        title = header_axis.text(
+            0.0, 0.72, "Waiting for telemetry", fontsize=12, transform=header_axis.transAxes
+        )
+        lap_times = header_axis.text(
+            0.0, 0.15, "", fontsize=11, transform=header_axis.transAxes
+        )
         speed_axis.set_ylabel("Speed (km/h)")
         # speed_axis.set_title("Speed")
         speed_axis.set_ylim(0.0, 350.0)
@@ -417,10 +427,17 @@ def plot_live(host: str, port: int) -> None:
             axis.set_xlim(0.0, 1.0)
             axis.set_xticks([i / 10 for i in range(11)])
             axis.grid(True, alpha=0.3)
-        speed_axis.legend(loc="upper left", ncols=3, fontsize=8)
-        controls_axis.legend(loc="upper right", ncols=3, fontsize=8)
-        gear_axis.legend(loc="upper left", ncols=3, fontsize=8)
-        figure.subplots_adjust(top=0.88, bottom=0.08, hspace=0.48)
+        legend_options = {
+            "loc": "lower left",
+            "bbox_to_anchor": (0.0, 1.02),
+            "borderaxespad": 0.0,
+            "ncols": 3,
+            "fontsize": 8,
+        }
+        speed_axis.legend(**legend_options)
+        controls_axis.legend(**legend_options)
+        gear_axis.legend(**legend_options)
+        figure.subplots_adjust(left=0.1, right=0.97, top=0.98, bottom=0.07)
         speed_limit = 350.0
         gear_min, gear_max = -1, 6
 
