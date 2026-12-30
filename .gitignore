@@ -9,3 +9,5 @@ record/
 
 # Virtual environments
 .venv
+
+.bat

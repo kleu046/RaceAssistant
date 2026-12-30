@@ -7,8 +7,13 @@ running; its UDP Relay plugin is not needed for this path.
 
 ## 1. Start the receiver
 
-On the receiving computer, install the project dependencies and run the live
-plot:
+Ollama is required on the receiving computer, which runs `main.py`. The race
+assistant uses an AI model that runs locally on that computer. The configured
+race engineer model is `qwen3.5:4b`; change `RACE_ENGINEER_MODEL` in
+`raceassistant/config.py` if you want to use a different Ollama model. The
+`phonon` model is used for spoken advice.
+
+Install the project dependencies and download the configured models:
 
 ```sh
 uv sync
@@ -79,6 +84,14 @@ smoothed for plotting; brief neutral gear blips above
 8 km/h are suppressed, while sustained neutral and stopped neutral remain.
 For another simulator or different fields, update the sender's `make_payload`
 function.
+
+## Lap record storage
+
+Lap records are saved locally in this project's `record/` folder as CSV files.
+The receiver keeps the latest valid lap and the best lap for each car and track;
+the latest file is overwritten when another valid lap completes, and the best
+file is updated only when a faster lap is recorded. These records are stored on
+the receiving computer that runs `main.py`.
 
 ## Python code layout
 
