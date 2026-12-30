@@ -88,3 +88,8 @@ analyzes samples, `laps.py` tracks laps and writes CSV records, `engineer.py`
 builds race-engineer advice, `plotting.py` draws the live display, and
 `receiver.py` handles diagnostic packet output. Shared data types and settings
 are in `models.py` and `config.py`.
+
+## License
+
+RaceAssistant is licensed under the MIT License. See [LICENSE](LICENSE) for the
+full license text.
