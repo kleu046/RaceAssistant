@@ -1,7 +1,7 @@
 @echo off
 title RaceAssistant - AC Telemetry Sender
 
-cd /d "C:\Users\kalok\Python Projects\RaceAssistant"
+cd /d "C:\REPLACE\WITH\PROJECT\PATH"
 
 uv run sender.py --target-ip 192.168.4.50 --port 20777
 

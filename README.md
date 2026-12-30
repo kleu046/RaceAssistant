@@ -5,6 +5,10 @@ game PC. `sender.py` reads that memory and sends selected fields as JSON over
 UDP. `main.py` receives those packets on the other computer. SimHub can keep
 running; its UDP Relay plugin is not needed for this path.
 
+Using [uv](https://docs.astral.sh/uv/) is the suggested way to install the
+Python dependencies and run the scripts. Run `uv sync` in the project folder
+on each computer, then use `uv run python ...` to launch the script there.
+
 ## 1. Start the receiver
 
 Ollama is required on the receiving computer, which runs `main.py`. The race
@@ -27,6 +31,10 @@ engineer's advice is printed in the terminal and spoken through the computer's
 audio output using Ollama's `phonon` speech model. Speech playback requires an
 Ollama version with speech-model support and the Ollama CLI available on `PATH`.
 
+On Windows, you can also start the receiver with `receive ac telemetry.bat`.
+Before running it, replace the placeholder in its `cd /d` line with the full
+path to this project folder on the receiving computer.
+
 Use `--diagnostic` instead of the default graph to print received packets.
 
 `0.0.0.0` listens on all local IPv4 interfaces. Allow inbound UDP port `20777`
@@ -34,19 +42,28 @@ in the receiver computer's firewall.
 
 ## 2. Start the sender on the Assetto Corsa PC
 
-Copy this project to the Windows PC that runs Assetto Corsa, then install the
-shared-memory reader:
+Copy this project to the Windows PC that runs Assetto Corsa. From the project
+folder, sync its dependencies, including the shared-memory reader:
 
 ```powershell
-py -m pip install py-assettocorsa
+uv sync
 ```
 
 While AC is in an active driving session, run `sender.py`, replacing the
 address with the receiver computer's LAN IP:
 
 ```powershell
-py sender.py --target-ip 192.168.4.40 --port 20777
+uv run python sender.py --target-ip 192.168.4.40 --port 20777
 ```
+
+If you prefer not to use `uv`, install the shared-memory reader with
+`py -m pip install py-assettocorsa`, then run the sender command above with
+`py sender.py` instead of `uv run python sender.py`.
+
+If you use `send ac telemetry.bat` to start the sender, edit its `cd /d` line
+and replace `C:\REPLACE\WITH\PROJECT\PATH` with the full path to this project
+folder on the Assetto Corsa PC. Also set `--target-ip` in the batch file to the
+receiving computer's LAN IP address.
 
 The sender transmits at 20 packets per second by default. Change the rate with
 `--rate`, for example `--rate 30`. The sender terminal reports when it connects
