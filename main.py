@@ -19,7 +19,9 @@ from typing import Any, Callable
 
 import matplotlib.pyplot as plt
 import ollama
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.animation import FuncAnimation
+from mpl_toolkits.mplot3d.art3d import Line3DCollection
 
 
 DEFAULT_HOST = "0.0.0.0"
@@ -28,7 +30,7 @@ MAX_DATAGRAM_SIZE = 65_535
 PREVIEW_BYTES = 48
 RECORD_DIRECTORY = Path(__file__).resolve().parent / "record"
 MIN_VALID_LAP_TIME_MS = 15_000
-MIN_LAP_POSITION_SPAN = 0.8
+MIN_LAP_POSITION_SPAN = 0.95
 RACE_ENGINEER_MODEL = "qwen3.5:4b"
 RACE_ENGINEER_SPEECH_MODEL = "phonon"
 
@@ -746,25 +748,39 @@ def telemetry_series(
     return positions, values
 
 
-def track_coordinates(
+def track_map_series(
     telemetry: list[dict[str, Any]],
-) -> tuple[list[float], list[float], list[float]]:
-    """Return finite 3D coordinate samples from a lap trace."""
-    xs: list[float] = []
-    ys: list[float] = []
-    zs: list[float] = []
+) -> tuple[list[tuple[float, float, float]], list[float], list[float]]:
+    """Return plot-space coordinates and control inputs for a lap trace."""
+    coordinates: list[tuple[float, float, float]] = []
+    throttles: list[float] = []
+    brakes: list[float] = []
     for sample in telemetry:
         try:
             x, y, z = (float(sample[field]) for field in ("x", "y", "z"))
         except (KeyError, TypeError, ValueError):
             continue
-        if all(math.isfinite(value) for value in (x, y, z)):
-            xs.append(x)
-            ys.append(y)
-            zs.append(z)
-    if len(xs) < 2:
+        if not all(math.isfinite(value) for value in (x, y, z)):
+            continue
+
+        controls: list[float] = []
+        for field in ("throttle", "brake"):
+            try:
+                amount = float(sample.get(field, 0.0))
+            except (TypeError, ValueError):
+                amount = 0.0
+            controls.append(
+                min(1.0, max(0.0, amount)) if math.isfinite(amount) else 0.0
+            )
+
+        # Matplotlib uses Z as its vertical axis. Plot AC's XZ ground plane
+        # horizontally and AC's Y height vertically.
+        coordinates.append((x, z, y))
+        throttles.append(controls[0])
+        brakes.append(controls[1])
+    if len(coordinates) < 2:
         return [], [], []
-    return xs, ys, zs
+    return coordinates, throttles, brakes
 
 
 def plot_live(host: str, port: int) -> None:
@@ -777,7 +793,20 @@ def plot_live(host: str, port: int) -> None:
         sock.setblocking(False)
         print(f"Plotting live telemetry on {host}:{port} (close the window to stop)")
 
+        figure_color = "#0B1118"
+        axes_color = "#141E29"
+        grid_color = "#30404F"
+        text_color = "#E2EAF2"
+        spine_color = "#455667"
+        throttle_cmap = LinearSegmentedColormap.from_list(
+            "dark_throttle", ["#173B5A", "#27B5FF"]
+        )
+        brake_cmap = LinearSegmentedColormap.from_list(
+            "dark_brake", ["#512832", "#FF5964"]
+        )
+
         figure = plt.figure(figsize=(15, 9))
+        figure.set_facecolor(figure_color)
         grid = figure.add_gridspec(
             4,
             2,
@@ -791,13 +820,25 @@ def plot_live(host: str, port: int) -> None:
         controls_axis = figure.add_subplot(grid[2, 0], sharex=speed_axis)
         gear_axis = figure.add_subplot(grid[3, 0], sharex=speed_axis)
         track_axis = figure.add_subplot(grid[1:, 1], projection="3d")
+        track_axis.grid(False)
         track_axis.set_axis_off()
+        track_axis.set_facecolor(axes_color)
         header_axis.set_axis_off()
         title = header_axis.text(
-            0.0, 0.72, "Waiting for telemetry", fontsize=12, transform=header_axis.transAxes
+            0.0,
+            0.72,
+            "Waiting for telemetry",
+            fontsize=12,
+            color=text_color,
+            transform=header_axis.transAxes,
         )
         lap_times = header_axis.text(
-            0.0, 0.15, "", fontsize=11, transform=header_axis.transAxes
+            0.0,
+            0.15,
+            "",
+            fontsize=11,
+            color=text_color,
+            transform=header_axis.transAxes,
         )
         speed_axis.set_ylabel("Speed (km/h)")
         # speed_axis.set_title("Speed")
@@ -812,9 +853,9 @@ def plot_live(host: str, port: int) -> None:
         gear_axis.set_yticks(range(-1, 7), ["R", "N", "1", "2", "3", "4", "5", "6"])
 
         lap_styles = (
-            ("Current", "tab:blue", "-"),
-            ("Last", "tab:orange", "--"),
-            ("Best", "tab:green", ":"),
+            ("Current", "#55C8FF", "-"),
+            ("Last", "#FFB45C", "--"),
+            ("Best", "#65E6B7", ":"),
         )
         speed_lines: dict[str, Any] = {}
         throttle_lines: dict[str, Any] = {}
@@ -824,31 +865,35 @@ def plot_live(host: str, port: int) -> None:
             marker = "." if label == "Current" else None
             (speed_lines[label],) = speed_axis.plot(
                 [], [], color=color, linestyle=linestyle, marker=marker,
-                linewidth=0.75, markersize=2.5, label=label
+                linewidth=1.2, markersize=3.5, label=label
             )
             (throttle_lines[label],) = controls_axis.plot(
                 [], [], color=color, linestyle="-", marker=marker,
-                linewidth=0.75, markersize=2.5, label=f"{label} throttle"
+                linewidth=1.2, markersize=3.5, label=f"{label} throttle"
             )
             (brake_lines[label],) = controls_axis.plot(
                 [], [], color=color, linestyle="--", marker=marker,
-                linewidth=0.75, markersize=2.5, label=f"{label} brake"
+                linewidth=1.2, markersize=3.5, label=f"{label} brake"
             )
             (gear_lines[label],) = gear_axis.plot(
                 [], [], color=color, linestyle=linestyle, marker=marker,
-                linewidth=0.75, markersize=2.5, drawstyle="steps-post", label=label
+                linewidth=1.2, markersize=3.5, drawstyle="steps-post", label=label
             )
-        (track_line,) = track_axis.plot([], [], [], color="tab:green", linewidth=1.0)
-        track_axis.set_xlabel("X")
-        track_axis.set_ylabel("Y")
-        track_axis.set_zlabel("Z")
-        track_axis.set_title("Best lap track")
-        track_axis.view_init(elev=28, azim=-55)
+        (track_line,) = track_axis.plot(
+            [], [], [], color="#B8C5D3", linewidth=2.2
+        )
+        track_axis.view_init(elev=-45, azim=-60)
 
         for axis in (speed_axis, controls_axis, gear_axis):
+            axis.set_facecolor(axes_color)
             axis.set_xlim(0.0, 1.0)
             axis.set_xticks([i / 10 for i in range(11)])
-            axis.grid(True, alpha=0.3)
+            axis.grid(True, color=grid_color, alpha=0.75, linewidth=0.7)
+            axis.tick_params(colors=text_color, labelcolor=text_color)
+            axis.xaxis.label.set_color(text_color)
+            axis.yaxis.label.set_color(text_color)
+            for spine in axis.spines.values():
+                spine.set_color(spine_color)
         legend_options = {
             "loc": "lower left",
             "bbox_to_anchor": (0.0, 1.02),
@@ -856,15 +901,20 @@ def plot_live(host: str, port: int) -> None:
             "ncols": 3,
             "fontsize": 8,
         }
-        speed_axis.legend(**legend_options)
-        controls_axis.legend(**legend_options)
-        gear_axis.legend(**legend_options)
+        for axis in (speed_axis, controls_axis, gear_axis):
+            legend = axis.legend(**legend_options)
+            legend.get_frame().set_facecolor(axes_color)
+            legend.get_frame().set_edgecolor(spine_color)
+            for legend_text in legend.get_texts():
+                legend_text.set_color(text_color)
         figure.subplots_adjust(left=0.07, right=0.98, top=0.97, bottom=0.07)
         speed_limit = 350.0
         gear_min, gear_max = -1, 6
+        plotted_best: LapRecord | None = None
+        track_overlays: list[Line3DCollection] = []
 
         def update(_frame: int) -> tuple[Any, ...]:
-            nonlocal speed_limit, gear_min, gear_max
+            nonlocal speed_limit, gear_min, gear_max, plotted_best
             while True:
                 try:
                     packet, _sender = sock.recvfrom(MAX_DATAGRAM_SIZE)
@@ -898,30 +948,70 @@ def plot_live(host: str, port: int) -> None:
                 all_gears.extend(y)
                 artists.append(gear_lines[label])
 
-            best_telemetry = (
-                samples.best_lap.telemetry if samples.best_lap is not None else []
-            )
-            track_x, track_y, track_z = track_coordinates(best_telemetry)
-            if track_x:
-                track_axis.set_axis_on()
-                track_line.set_data_3d(track_x, track_y, track_z)
-                bounds = [
-                    (min(values), max(values))
-                    for values in (track_x, track_y, track_z)
-                ]
-                spans = [max(high - low, 1.0) for low, high in bounds]
-                margin = max(spans) * 0.04
-                for setter, (low, high) in zip(
-                    (track_axis.set_xlim, track_axis.set_ylim, track_axis.set_zlim),
-                    bounds,
-                ):
-                    setter(low - margin, high + margin)
-                track_axis.set_box_aspect(
-                    tuple(span + 2 * margin for span in spans)
+            if samples.best_lap is not plotted_best:
+                plotted_best = samples.best_lap
+                for overlay in track_overlays:
+                    overlay.remove()
+                track_overlays.clear()
+
+                best_telemetry = (
+                    plotted_best.telemetry if plotted_best is not None else []
                 )
-            else:
-                track_line.set_data_3d([], [], [])
-                track_axis.set_axis_off()
+                coordinates, throttles, brakes = track_map_series(best_telemetry)
+                if coordinates:
+                    track_line.set_data_3d(
+                        [point[0] for point in coordinates],
+                        [point[1] for point in coordinates],
+                        [point[2] for point in coordinates],
+                    )
+                    bounds = [
+                        (
+                            min(point[axis] for point in coordinates),
+                            max(point[axis] for point in coordinates),
+                        )
+                        for axis in range(3)
+                    ]
+                    spans = [max(high - low, 1.0) for low, high in bounds]
+                    margin = max(spans) * 0.04
+                    for setter, (low, high) in zip(
+                        (
+                            track_axis.set_xlim,
+                            track_axis.set_ylim,
+                            track_axis.set_zlim,
+                        ),
+                        bounds,
+                    ):
+                        setter(low - margin, high + margin)
+                    track_axis.set_box_aspect(
+                        tuple(span + 2 * margin for span in spans)
+                    )
+
+                    segments = [
+                        (coordinates[index], coordinates[index + 1])
+                        for index in range(len(coordinates) - 1)
+                    ]
+                    for amounts, color_map in (
+                        (throttles, throttle_cmap),
+                        (brakes, brake_cmap),
+                    ):
+                        active_segments = []
+                        colors = []
+                        for index, segment in enumerate(segments):
+                            amount = (amounts[index] + amounts[index + 1]) / 2
+                            if amount > 0.01:
+                                active_segments.append(segment)
+                                colors.append(color_map(amount))
+                        if active_segments:
+                            overlay = Line3DCollection(
+                                active_segments,
+                                colors=colors,
+                                linewidths=4.5,
+                            )
+                            track_axis.add_collection3d(overlay)
+                            track_overlays.append(overlay)
+                else:
+                    track_line.set_data_3d([], [], [])
+                    track_axis.set_axis_off()
 
             if all_speeds:
                 needed_limit = max(
