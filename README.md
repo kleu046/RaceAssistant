@@ -12,8 +12,15 @@ plot:
 
 ```sh
 uv sync
+ollama pull qwen3.5:4b
+ollama pull phonon
 uv run python main.py --host 0.0.0.0 --port 20777
 ```
+
+Keep Ollama running on the receiving computer. After each valid lap, the race
+engineer's advice is printed in the terminal and spoken through the computer's
+audio output using Ollama's `phonon` speech model. Speech playback requires an
+Ollama version with speech-model support and the Ollama CLI available on `PATH`.
 
 Use `--diagnostic` instead of the default graph to print received packets.
 

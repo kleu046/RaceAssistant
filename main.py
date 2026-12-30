@@ -9,6 +9,7 @@ import math
 import queue
 import re
 import socket
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ RECORD_DIRECTORY = Path(__file__).resolve().parent / "record"
 MIN_VALID_LAP_TIME_MS = 15_000
 MIN_LAP_POSITION_SPAN = 0.8
 RACE_ENGINEER_MODEL = "qwen3.5:4b"
+RACE_ENGINEER_SPEECH_MODEL = "phonon"
 
 
 def format_packet(packet: bytes) -> str:
@@ -555,14 +557,17 @@ def race_engineer_payload(
 
 
 class LocalRaceEngineer:
-    """Ask local Ollama for one concise insight after each valid lap."""
+    """Ask local Ollama for lap advice and speak it without blocking telemetry."""
 
     def __init__(self) -> None:
         self.requests: queue.Queue[
             tuple[str, str, LapRecord, LapRecord | None]
         ] = queue.Queue()
+        self.speech_requests: queue.Queue[str] = queue.Queue()
         worker = threading.Thread(target=self._work, daemon=True)
         worker.start()
+        speech_worker = threading.Thread(target=self._speak_work, daemon=True)
+        speech_worker.start()
 
     def submit(
         self,
@@ -586,10 +591,39 @@ class LocalRaceEngineer:
                 payload = race_engineer_payload(car, track, last_lap, best_lap)
                 feedback = self._analyze(payload)
                 print(feedback, flush=True)
+                spoken_advice = self._spoken_advice(feedback)
+                if spoken_advice:
+                    self.speech_requests.put(spoken_advice)
             except Exception as error:
                 print(f"Race engineer error: {error}", flush=True)
             finally:
                 self.requests.task_done()
+
+    def _speak_work(self) -> None:
+        while True:
+            advice = self.speech_requests.get()
+            try:
+                result = subprocess.run(
+                    ["ollama", "run", RACE_ENGINEER_SPEECH_MODEL, advice],
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                if result.returncode != 0:
+                    detail = result.stderr.strip() or f"exit code {result.returncode}"
+                    print(f"Race engineer speech error: {detail}", flush=True)
+            except OSError as error:
+                print(f"Race engineer speech error: {error}", flush=True)
+            finally:
+                self.speech_requests.task_done()
+
+    @staticmethod
+    def _spoken_advice(feedback: str) -> str | None:
+        """Return only successful advice, without the terminal metadata line."""
+        _prefix, separator, advice = feedback.partition("\n")
+        if separator and advice.startswith("Focus "):
+            return advice
+        return None
 
     @staticmethod
     def _analyze(payload: dict[str, Any]) -> str:
