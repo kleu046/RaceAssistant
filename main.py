@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import csv
 import json
 import math
@@ -877,107 +878,81 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[index]
 
 
-def _corner_directions(
-    steer: list[float | None],
-    lateral_g: list[float | None],
-    geometry: list[float | None],
-    steer_threshold: float,
-    lateral_threshold: float,
-    geometry_threshold: float,
-) -> tuple[list[bool], list[int], list[float]]:
-    """Combine steering, lateral G, and XZ path curvature into corner evidence."""
-    active: list[bool] = []
-    directions: list[int] = []
-    scores: list[float] = []
-    for steer_value, g_value, curve_value in zip(steer, lateral_g, geometry):
-        steer_ratio = (
-            abs(steer_value) / steer_threshold
-            if steer_value is not None
-            else 0.0
-        )
-        g_ratio = (
-            abs(g_value) / lateral_threshold if g_value is not None else 0.0
-        )
-        curve_ratio = (
-            abs(curve_value) / geometry_threshold
-            if curve_value is not None
-            else 0.0
-        )
-        steering = steer_ratio >= 1.0
-        g_loading = g_ratio >= 1.0
-        curved_path = curve_ratio >= 1.0
-        active.append(
-            (steering and (g_loading or curved_path))
-            or (g_loading and curved_path)
-        )
-        if steering and steer_value is not None:
-            directions.append(1 if steer_value > 0 else -1)
-        elif g_loading and g_value is not None:
-            directions.append(1 if g_value > 0 else -1)
-        elif curved_path and curve_value is not None:
-            directions.append(1 if curve_value > 0 else -1)
-        else:
-            directions.append(0)
-        scores.append(g_ratio + 0.3 * steer_ratio + 0.15 * curve_ratio)
-    return active, directions, scores
-
-
 def annotate_corner_numbers(
     telemetry: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Number sustained turns and attach each turn number to its samples.
+    """Detect sustained X/Z turns, then number their apexes by lap position.
 
-    Steering and lateral G establish the driver's turn input and load. A
-    heading change derived from the world X/Z coordinates corroborates turns,
-    especially when one of the physics signals is weak at low speed.
+    Steering and lateral G support the geometry signal. G by itself never
+    creates a corner, which filters short lateral-G spikes during corrections.
     """
-    count = len(telemetry)
     annotated = [
         {**sample, "corner_number": None, "corner_apex": False}
         for sample in telemetry
     ]
-    if count < 4:
+    positions_by_row = [
+        _finite_number(sample.get("car_position")) for sample in telemetry
+    ]
+    ordered_rows = sorted(
+        (
+            (position, row_index)
+            for row_index, position in enumerate(positions_by_row)
+            if position is not None and 0.0 <= position <= 1.0
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    count = len(ordered_rows)
+    if count < 8:
         return annotated
 
-    positions = [_finite_number(sample.get("car_position")) for sample in telemetry]
+    positions = [position for position, _row_index in ordered_rows]
+    row_indices = [row_index for _position, row_index in ordered_rows]
     steer = _smooth_signal(
-        [_finite_number(sample.get("steer")) for sample in telemetry]
+        [_finite_number(telemetry[row_index].get("steer")) for row_index in row_indices]
     )
-    lateral_g = _smooth_signal([_sample_lateral_g(sample) for sample in telemetry])
-    xyz: list[tuple[float, float, float] | None] = []
-    for sample in telemetry:
+    lateral_g = _smooth_signal(
+        [_sample_lateral_g(telemetry[row_index]) for row_index in row_indices]
+    )
+    xz: list[tuple[float, float] | None] = []
+    for row_index in row_indices:
+        sample = telemetry[row_index]
         x = _finite_number(sample.get("x"))
-        y = _finite_number(sample.get("y"))
         z = _finite_number(sample.get("z"))
-        xyz.append(
-            (x, y, z)
-            if x is not None and y is not None and z is not None
-            else None
-        )
+        xz.append((x, z) if x is not None and z is not None else None)
 
-    # Use 3D movement to validate each chord, then measure horizontal XZ
-    # heading change so elevation does not create false corners.
+    # Compare headings on either side of each position. Wrapping the lookup
+    # keeps a corner at the start/finish line continuous.
     geometry: list[float | None] = [None] * count
-    window = 5
-    for index in range(window, count - window):
-        before = xyz[index - window]
-        pivot = xyz[index]
-        after = xyz[index + window]
+    position_window = 0.004
+    for index, position in enumerate(positions):
+        before_position = position - position_window
+        after_position = position + position_window
+        if before_position < 0.0:
+            before_index = bisect_right(positions, before_position + 1.0) - 1
+        else:
+            before_index = bisect_right(positions, before_position) - 1
+        if after_position > 1.0:
+            after_index = bisect_left(positions, after_position - 1.0)
+        else:
+            after_index = bisect_left(positions, after_position)
+        if before_index < 0:
+            before_index = count - 1
+        if after_index >= count:
+            after_index = 0
+
+        before = xz[before_index]
+        pivot = xz[index]
+        after = xz[after_index]
         if before is None or pivot is None or after is None:
             continue
-        first_3d = tuple(pivot[axis] - before[axis] for axis in range(3))
-        second_3d = tuple(after[axis] - pivot[axis] for axis in range(3))
-        if math.sqrt(sum(component * component for component in first_3d)) < 0.15:
-            continue
-        if math.sqrt(sum(component * component for component in second_3d)) < 0.15:
-            continue
-        first = (pivot[0] - before[0], pivot[2] - before[2])
-        second = (after[0] - pivot[0], after[2] - pivot[2])
+        first = (pivot[0] - before[0], pivot[1] - before[1])
+        second = (after[0] - pivot[0], after[1] - pivot[1])
         if math.hypot(*first) < 0.15 or math.hypot(*second) < 0.15:
             continue
         cross = first[0] * second[1] - first[1] * second[0]
         dot = first[0] * second[0] + first[1] * second[1]
         geometry[index] = math.atan2(cross, dot)
+    geometry = _smooth_signal(geometry)
 
     steer_values = [abs(value) for value in steer if value is not None]
     g_values = [abs(value) for value in lateral_g if value is not None]
@@ -985,123 +960,69 @@ def annotate_corner_numbers(
     # AC normally reports steering in degrees; accept radians too.
     steer_floor = 0.04 if steer_reference <= 1.5 else 2.5
     steer_threshold = max(steer_floor, steer_reference * 0.18)
-    lateral_threshold = max(0.12, _percentile(g_values, 0.90) * 0.22)
-    geometry_threshold = math.radians(1.0)
-    active, directions, scores = _corner_directions(
-        steer,
-        lateral_g,
-        geometry,
-        steer_threshold,
-        lateral_threshold,
-        geometry_threshold,
-    )
+    lateral_threshold = max(0.12, _percentile(g_values, 0.90) * 0.10)
+    geometry_threshold = math.radians(3.5)
+    active: list[bool] = []
+    direction: list[int] = []
+    score: list[float] = []
+    for steer_value, g_value, curve_value in zip(steer, lateral_g, geometry):
+        steer_ratio = abs(steer_value or 0.0) / steer_threshold
+        g_ratio = abs(g_value or 0.0) / lateral_threshold
+        curve_ratio = abs(curve_value or 0.0) / geometry_threshold
+        steering_active = steer_ratio >= 1.0
+        g_active = g_ratio >= 1.0
+        curve_active = curve_ratio >= 1.0
+        # Geometry is required; steering or lateral G can support the turn.
+        # G alone cannot create a corner on a straight or set its apex.
+        active.append(curve_active and (steering_active or g_active))
+        direction.append(
+            1 if curve_value is not None and curve_value > 0 else -1
+        )
+        score.append(
+            curve_ratio
+            + 0.25 * min(steer_ratio, 4.0)
+        )
 
-    # Join short gaps only when the turn direction agrees. This avoids making
-    # every small steering/G fluctuation a separate corner.
-    raw_groups: list[list[int]] = []
-    index = 0
-    while index < count:
-        if not active[index]:
-            index += 1
-            continue
-        end = index + 1
-        while end < count and active[end]:
-            end += 1
-        raw_groups.append(list(range(index, end)))
-        index = end
-
+    # Group nearby active samples unless X/Z curvature reverses direction.
+    max_gap = 0.005
     groups: list[list[int]] = []
-    for group in raw_groups:
-        if groups and group[0] - groups[-1][-1] - 1 <= 4:
-            left_direction = next(
-                (directions[i] for i in reversed(groups[-1]) if directions[i]), 0
-            )
-            right_direction = next(
-                (directions[i] for i in group if directions[i]), 0
-            )
-            if (
-                not left_direction
-                or not right_direction
-                or left_direction == right_direction
-            ):
-                groups[-1].extend(range(groups[-1][-1] + 1, group[0]))
-                groups[-1].extend(group)
+    for index, is_active in enumerate(active):
+        if not is_active:
+            continue
+        if groups:
+            previous = groups[-1][-1]
+            gap = positions[index] - positions[previous]
+            if gap <= max_gap and direction[index] == direction[previous]:
+                groups[-1].append(index)
                 continue
-        groups.append(group)
+        groups.append([index])
 
-    # Split a continuous S-bend when steering reverses and holds the new
-    # direction for at least two samples.
-    split_groups: list[list[int]] = []
-    for group in groups:
-        start = 0
-        current_direction = next((directions[i] for i in group if directions[i]), 0)
-        reverse_start: int | None = None
-        reverse_count = 0
-        for offset, row_index in enumerate(group):
-            direction = directions[row_index]
-            if current_direction and direction == -current_direction:
-                if reverse_start is None:
-                    reverse_start = offset
-                reverse_count += 1
-                if reverse_count >= 2:
-                    if reverse_start > start:
-                        split_groups.append(group[start:reverse_start])
-                    start = reverse_start
-                    current_direction = -current_direction
-                    reverse_start = None
-                    reverse_count = 0
-            elif direction == current_direction or direction == 0:
-                reverse_start = None
-                reverse_count = 0
-            elif not current_direction:
-                current_direction = direction
-        if len(group) - start:
-            split_groups.append(group[start:])
-
-    # Treat activity on both sides of the finish line as the same turn where
-    # the detected steering direction agrees.
-    if len(split_groups) >= 2:
-        first_group, last_group = split_groups[0], split_groups[-1]
-        first_position = positions[first_group[0]]
-        last_position = positions[last_group[-1]]
+    # A turn crossing the start/finish line is one corner, not two.
+    if len(groups) >= 2:
+        first_group, last_group = groups[0], groups[-1]
+        wrap_gap = positions[first_group[0]] + 1.0 - positions[last_group[-1]]
         if (
-            first_position is not None
-            and last_position is not None
-            and first_position <= 0.04
-            and last_position >= 0.96
+            wrap_gap <= max_gap
+            and direction[first_group[0]] == direction[last_group[-1]]
         ):
-            first_direction = next(
-                (directions[i] for i in first_group if directions[i]), 0
-            )
-            last_direction = next(
-                (directions[i] for i in reversed(last_group) if directions[i]), 0
-            )
-            if (
-                not first_direction
-                or not last_direction
-                or first_direction == last_direction
-            ):
-                split_groups[0] = last_group + first_group
-                split_groups.pop()
+            groups[0] = last_group + first_group
+            groups.pop()
 
-    valid_groups = [
-        group for group in split_groups if sum(active[row_index] for row_index in group) >= 4
-    ]
-    # Number turns by each apex's normalized lap position, never packet time.
+    valid_groups = [group for group in groups if len(group) >= 4]
     numbered_groups: list[tuple[float, int, list[int]]] = []
     for group in valid_groups:
-        apex = max(group, key=lambda row_index: scores[row_index])
-        position = positions[apex]
-        numbered_groups.append(
-            (position if position is not None else math.inf, apex, group)
-        )
+        apex = max(group, key=lambda index: score[index])
+        numbered_groups.append((positions[apex], apex, group))
     numbered_groups.sort(key=lambda item: (item[0], item[1]))
-    for corner_number, (_position, apex, group) in enumerate(
+
+    for corner_number, (_apex_position, _apex, group) in enumerate(
         numbered_groups, start=1
     ):
-        for row_index in group:
+        for ordered_index in group:
+            row_index = row_indices[ordered_index]
             annotated[row_index]["corner_number"] = corner_number
-            annotated[row_index]["corner_apex"] = row_index == apex
+        apex_index = max(group, key=lambda index: score[index])
+        annotated[row_indices[apex_index]]["corner_apex"] = True
     return annotated
 
 
@@ -1207,11 +1128,13 @@ def track_map_series(
 
 def track_map_corner_labels(
     telemetry: list[dict[str, Any]],
-) -> list[tuple[int, float, float]]:
-    """Return one offset X/Z label point for each numbered corner."""
+) -> list[tuple[int, float, float, float]]:
+    """Return turn number, normalized position, and offset X/Z label point."""
     coordinate_rows: list[tuple[int, float, float]] = []
     coordinate_index_by_row: dict[int, int] = {}
-    samples_by_corner: dict[int, list[tuple[bool, float, int, float, float]]] = {}
+    samples_by_corner: dict[
+        int, list[tuple[bool, float, int, float, float, float]]
+    ] = {}
     for row_index, sample in enumerate(telemetry):
         try:
             x, z = float(sample["x"]), float(sample["z"])
@@ -1223,13 +1146,23 @@ def track_map_corner_labels(
         coordinate_rows.append((row_index, x, z))
         try:
             corner_number = int(sample["corner_number"])
+            car_position = float(sample["car_position"])
         except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(car_position):
             continue
         lateral_g = _sample_lateral_g(sample)
         steer = _finite_number(sample.get("steer"))
         strength = abs(lateral_g or 0.0) + 0.1 * abs(steer or 0.0)
         samples_by_corner.setdefault(corner_number, []).append(
-            (sample.get("corner_apex") is True, strength, row_index, x, z)
+            (
+                sample.get("corner_apex") is True,
+                strength,
+                row_index,
+                x,
+                z,
+                car_position,
+            )
         )
     if not coordinate_rows:
         return []
@@ -1243,11 +1176,13 @@ def track_map_corner_labels(
     )
     offset_distance = max(4.0, offset_distance * 0.04)
 
-    labels: list[tuple[int, float, float]] = []
+    labels: list[tuple[int, float, float, float]] = []
     for corner_number in sorted(samples_by_corner):
         corner_samples = samples_by_corner[corner_number]
         apex_samples = [sample for sample in corner_samples if sample[0]]
-        _apex, _strength, row_index, x, z = max(apex_samples or corner_samples)
+        _apex, _strength, row_index, x, z, car_position = max(
+            apex_samples or corner_samples
+        )
         map_index = coordinate_index_by_row[row_index]
         point_count = len(coordinate_rows)
         before = coordinate_rows[(map_index - 4) % point_count]
@@ -1260,7 +1195,7 @@ def track_map_corner_labels(
             tangent_z = coordinate_rows[(map_index + 1) % point_count][2] - z
             tangent_length = math.hypot(tangent_x, tangent_z)
         if tangent_length < 0.1:
-            labels.append((corner_number, x, z))
+            labels.append((corner_number, car_position, x, z))
             continue
 
         normal_x = -tangent_z / tangent_length
@@ -1271,6 +1206,7 @@ def track_map_corner_labels(
         labels.append(
             (
                 corner_number,
+                car_position,
                 x + normal_x * offset_distance,
                 z + normal_z * offset_distance,
             )
@@ -1387,8 +1323,13 @@ def plot_live(host: str, port: int) -> None:
             axis.set_xticks([i / 10 for i in range(11)])
             axis.grid(True, color=grid_color, alpha=0.75, linewidth=0.7)
             axis.tick_params(colors=text_color, labelcolor=text_color)
+            show_x_ticks = axis is gear_axis
             axis.tick_params(
-                axis="x", which="both", bottom=False, top=False, labelbottom=False
+                axis="x",
+                which="both",
+                bottom=show_x_ticks,
+                top=False,
+                labelbottom=show_x_ticks,
             )
             axis.xaxis.label.set_color(text_color)
             axis.yaxis.label.set_color(text_color)
@@ -1515,17 +1456,20 @@ def plot_live(host: str, port: int) -> None:
                             )
                             track_axis.add_collection(overlay)
                             track_overlays.append(overlay)
-                    for corner_number, x, z in track_map_corner_labels(best_telemetry):
+                    for corner_number, car_position, x, z in track_map_corner_labels(
+                        best_telemetry
+                    ):
                         corner_text = track_axis.annotate(
-                            str(corner_number),
+                            f"T{corner_number}\n{car_position:.3f}",
                             (x, z),
                             color="#FFFFFF",
-                            fontsize=10,
+                            fontsize=9,
                             fontweight="bold",
+                            linespacing=0.9,
                             ha="center",
                             va="center",
                             bbox={
-                                "boxstyle": "circle,pad=0.36",
+                                "boxstyle": "round,pad=0.35",
                                 "facecolor": "#101820",
                                 "edgecolor": "#FFD166",
                                 "linewidth": 1.4,

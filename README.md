@@ -52,9 +52,11 @@ to AC shared memory.
 The sender emits one UTF-8 JSON object per UDP datagram with car and track IDs,
 normalized `car_position`, world coordinates `x`, `y`, and `z`, lap timing,
 speed, gear, throttle, brake, steering angle, the three-component `acc_g`
-vector, and `lateral_g`. After a valid lap completes, the receiver uses steering,
-lateral G, and heading changes from the 3D coordinate samples to number sustained
-turns in normalized-position order. The turn numbers are added to the last lap
+vector, and `lateral_g`. After a valid lap completes, the receiver uses steering
+and horizontal X/Z path curvature to detect sustained turns. Lateral G supports
+strong-curvature detections but cannot create a corner on its own, reducing
+false turns from steering corrections. Turns are numbered by apex
+`car_position`. The turn numbers are added to the last lap
 and saved best-lap telemetry. Each telemetry chart overlays current, last
 completed, and best laps against normalized lap position; the best lap is loaded
 from disk and current and last laps are kept in memory. A saved last lap is
@@ -64,8 +66,9 @@ last, and best. The most recent valid lap is written to
 lap. When a completed lap beats the stored best, its telemetry is written to
 `record/<car>__<track>_best.csv`, keeping the best and last records separate.
 The live track map uses a flat X/Z view, with turns
-numbered by apex position from normalized position 0 and labels offset beside
-the track line. The best lap has blue/red throttle/brake gradients that fade
+numbered by apex position from normalized position 0; each offset map badge
+shows the turn number and normalized position. The gear plot shows the
+normalized-position x ticks. The best lap has blue/red throttle/brake gradients that fade
 with input strength. The last lap uses a thinner throttle line that darkens to
 black with a pale outline, plus a brighter yellow brake gradient. Both last-lap
 lines fade with input and reach opacity 1.0 at full input. The map hides
