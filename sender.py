@@ -6,8 +6,15 @@ import argparse
 import json
 import socket
 import time
+from typing import Any
 
 from ac import ACSharedMemory
+
+
+DEFAULT_PORT = 20777
+DEFAULT_RATE = 20.0
+STATUS_INTERVAL_SECONDS = 2.0
+RECONNECT_INTERVAL_SECONDS = 1.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -19,12 +26,14 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="LAN IP address of the computer running main.py",
     )
-    parser.add_argument("--port", type=int, default=20777, help="receiver UDP port")
+    parser.add_argument(
+        "--port", type=int, default=DEFAULT_PORT, help="receiver UDP port"
+    )
     parser.add_argument(
         "--rate",
         type=float,
-        default=20.0,
-        help="send rate in packets per second (default: 20)",
+        default=DEFAULT_RATE,
+        help=f"send rate in packets per second (default: {DEFAULT_RATE:g})",
     )
     args = parser.parse_args()
     if args.port < 1 or args.port > 65535:
@@ -34,11 +43,10 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def make_payload(static: object, physics: object, graphics: object) -> dict[str, object]:
+def make_payload(static: Any, physics: Any, graphics: Any) -> dict[str, Any]:
     """Select useful fields from the AC shared-memory snapshot."""
     acc_g = [float(component) for component in physics.acc_g]
     return {
-        # "game": "assetto_corsa",
         "car": static.car_model,
         "track": static.track,
         "car_position": graphics.normalized_car_position,
@@ -51,23 +59,20 @@ def make_payload(static: object, physics: object, graphics: object) -> dict[str,
         "last_lap_time": graphics.i_last_time,
         "last_lap_time_text": graphics.last_time,
         "speed_kmh": physics.speed_kmh,
-        # "rpm": physics.rpms,
         "gear": physics.gear,
         "throttle": physics.gas,
         "brake": physics.brake,
-        #"clutch": physics.clutch,
         "steer": physics.steer_angle,
-        #"fuel": physics.fuel,
         "acc_g": acc_g,
         # Assetto Corsa's first acceleration component is the car's lateral axis.
         "lateral_g": acc_g[0],
     }
 
 
-def report_status(physics: object, last_status: float) -> float:
+def report_status(physics: Any, last_status: float) -> float:
     """Print a short telemetry status every two seconds."""
     now = time.monotonic()
-    if now - last_status >= 2.0:
+    if now - last_status >= STATUS_INTERVAL_SECONDS:
         print(
             f"Sent: {physics.speed_kmh:.1f} km/h, "
             f"{physics.rpms} rpm, gear {physics.gear}",
@@ -109,7 +114,7 @@ def main(show_status: bool = False) -> None:
                     "waiting for an active driving session...",
                     flush=True,
                 )
-                time.sleep(1.0)
+                time.sleep(RECONNECT_INTERVAL_SECONDS)
             except KeyboardInterrupt:
                 print("\nStopped sending telemetry.")
                 return

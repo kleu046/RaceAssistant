@@ -79,3 +79,12 @@ smoothed for plotting; brief neutral gear blips above
 8 km/h are suppressed, while sustained neutral and stopped neutral remain.
 For another simulator or different fields, update the sender's `make_payload`
 function.
+
+## Python code layout
+
+`main.py` is the receiver entry point and `sender.py` reads Assetto Corsa shared
+memory. Receiver logic lives in `raceassistant/`: `telemetry.py` parses and
+analyzes samples, `laps.py` tracks laps and writes CSV records, `engineer.py`
+builds race-engineer advice, `plotting.py` draws the live display, and
+`receiver.py` handles diagnostic packet output. Shared data types and settings
+are in `models.py` and `config.py`.
