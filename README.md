@@ -62,7 +62,11 @@ best. When a completed lap beats the stored best, its telemetry is written to
 `record/<car>__<track>_best.csv`, replacing the previous best for that
 combination. Best-lap CSV files include the coordinate samples when the sender
 provides them. The live graph shows a 3D track map only when the saved best lap
-has usable `x`, `y`, and `z` samples. It uses a 45-degree view with the track
-map's coordinate axes, grid, and labels hidden, on a dark background. Throttle
-and brake overlays use brighter blue and red for stronger inputs. For another
-simulator or different fields, update the sender's `make_payload` function.
+has usable `x`, `y`, and `z` samples. The map panel is larger, with a thicker
+base trace and throttle/brake overlays. It uses a 45-degree view with the
+track map's coordinate axes, grid, and labels hidden, on a dark background.
+Throttle and brake overlays use brighter blue and red for stronger inputs.
+Isolated throttle spikes are smoothed for plotting; brief neutral gear blips
+above 8 km/h are suppressed, while sustained neutral and stopped neutral remain.
+For another simulator or different fields, update the sender's `make_payload`
+function.

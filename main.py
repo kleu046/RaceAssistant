@@ -723,6 +723,27 @@ def receive(host: str, port: int) -> None:
             print("\nStopped listening.")
 
 
+def suppress_isolated_spikes(
+    values: list[float],
+    *,
+    minimum_jump: float = 0.25,
+    neighbor_tolerance: float = 0.1,
+) -> list[float]:
+    """Replace a one-sample spike when both neighboring values agree."""
+    filtered = values.copy()
+    for index in range(1, len(values) - 1):
+        previous = values[index - 1]
+        current = values[index]
+        following = values[index + 1]
+        if (
+            abs(previous - following) <= neighbor_tolerance
+            and abs(current - previous) >= minimum_jump
+            and abs(current - following) >= minimum_jump
+        ):
+            filtered[index] = (previous + following) / 2
+    return filtered
+
+
 def telemetry_series(
     telemetry: list[dict[str, Any]],
     field: str,
@@ -732,6 +753,7 @@ def telemetry_series(
     """Get x/y values from a lap's telemetry rows."""
     positions: list[float] = []
     values: list[float] = []
+    speeds: list[float | None] = []
     for sample in telemetry:
         try:
             position = float(sample["car_position"])
@@ -740,12 +762,53 @@ def telemetry_series(
             continue
         if not math.isfinite(position) or not math.isfinite(value):
             continue
+        try:
+            speed = float(sample["speed_kmh"])
+        except (KeyError, TypeError, ValueError):
+            speed = None
+        if speed is not None and not math.isfinite(speed):
+            speed = None
         if ac_gear:
             # AC encodes reverse=0, neutral=1, first=2, so show R=-1/N=0.
             value -= 1
         positions.append(position)
         values.append(value)
-    return positions, values
+        speeds.append(speed)
+
+    if field == "throttle":
+        values = suppress_isolated_spikes(values)
+
+    if ac_gear:
+        index = 0
+        while index < len(values):
+            if values[index] != 0:
+                index += 1
+                continue
+            run_end = index + 1
+            while run_end < len(values) and values[run_end] == 0:
+                run_end += 1
+            moving = any(
+                speed is not None and speed > 8.0
+                for speed in speeds[index:run_end]
+            )
+            if moving and run_end - index < 3:
+                previous_gear = values[index - 1] if index > 0 else math.nan
+                next_gear = values[run_end] if run_end < len(values) else math.nan
+                replacement = (
+                    previous_gear
+                    if math.isfinite(previous_gear) and previous_gear != 0
+                    else next_gear
+                )
+                for neutral_index in range(index, run_end):
+                    values[neutral_index] = replacement
+            index = run_end
+
+    valid_rows = [
+        (position, value)
+        for position, value in zip(positions, values)
+        if math.isfinite(position) and math.isfinite(value)
+    ]
+    return [row[0] for row in valid_rows], [row[1] for row in valid_rows]
 
 
 def track_map_series(
@@ -780,7 +843,7 @@ def track_map_series(
         brakes.append(controls[1])
     if len(coordinates) < 2:
         return [], [], []
-    return coordinates, throttles, brakes
+    return coordinates, suppress_isolated_spikes(throttles), brakes
 
 
 def plot_live(host: str, port: int) -> None:
@@ -805,13 +868,13 @@ def plot_live(host: str, port: int) -> None:
             "dark_brake", ["#512832", "#FF5964"]
         )
 
-        figure = plt.figure(figsize=(15, 9))
+        figure = plt.figure(figsize=(16, 9.5))
         figure.set_facecolor(figure_color)
         grid = figure.add_gridspec(
             4,
             2,
             height_ratios=[0.28, 1, 1, 1],
-            width_ratios=[1.65, 1],
+            width_ratios=[1.15, 1.6],
             hspace=0.48,
             wspace=0.28,
         )
@@ -880,7 +943,7 @@ def plot_live(host: str, port: int) -> None:
                 linewidth=1.2, markersize=3.5, drawstyle="steps-post", label=label
             )
         (track_line,) = track_axis.plot(
-            [], [], [], color="#B8C5D3", linewidth=2.2
+            [], [], [], color="#B8C5D3", linewidth=3.6
         )
         track_axis.view_init(elev=-45, azim=-60)
 
@@ -1005,7 +1068,7 @@ def plot_live(host: str, port: int) -> None:
                             overlay = Line3DCollection(
                                 active_segments,
                                 colors=colors,
-                                linewidths=4.5,
+                                linewidths=6.0,
                             )
                             track_axis.add_collection3d(overlay)
                             track_overlays.append(overlay)
