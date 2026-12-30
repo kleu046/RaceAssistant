@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
 
 def make_payload(static: object, physics: object, graphics: object) -> dict[str, object]:
     """Select useful fields from the AC shared-memory snapshot."""
+    acc_g = [float(component) for component in physics.acc_g]
     return {
         # "game": "assetto_corsa",
         "car": static.car_model,
@@ -57,6 +58,9 @@ def make_payload(static: object, physics: object, graphics: object) -> dict[str,
         #"clutch": physics.clutch,
         "steer": physics.steer_angle,
         #"fuel": physics.fuel,
+        "acc_g": acc_g,
+        # Assetto Corsa's first acceleration component is the car's lateral axis.
+        "lateral_g": acc_g[0],
     }
 
 

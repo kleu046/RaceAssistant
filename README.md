@@ -49,24 +49,28 @@ to AC shared memory.
 
 ## Packet format
 
-The sender emits one UTF-8 JSON object per UDP datagram with `car`, `track`,
-`car_position` (normalized 0–1), world coordinates `x`, `y`, and `z`,
-`completed_laps`, `current_lap_time` (integer
-milliseconds), `current_lap_time_text`, `last_lap_time` (integer milliseconds),
-`last_lap_time_text`, `speed_kmh`, `rpm`, `gear`, `throttle`, `brake`, `clutch`,
-`steer`, and `fuel`. The receiver shows separate charts for speed, throttle and
-brake, and gear. Each chart overlays current, last completed, and best laps
-against normalized lap position; the best lap is loaded from disk and current
-and last laps are kept in memory. Lap time readouts show current, last, and
-best. When a completed lap beats the stored best, its telemetry is written to
-`record/<car>__<track>_best.csv`, replacing the previous best for that
-combination. Best-lap CSV files include the coordinate samples when the sender
-provides them. The live graph shows a 3D track map only when the saved best lap
-has usable `x`, `y`, and `z` samples. The map panel is larger, with a thicker
-base trace and throttle/brake overlays. It uses a 45-degree view with the
-track map's coordinate axes, grid, and labels hidden, on a dark background.
-Throttle and brake overlays use brighter blue and red for stronger inputs.
-Isolated throttle spikes are smoothed for plotting; brief neutral gear blips
-above 8 km/h are suppressed, while sustained neutral and stopped neutral remain.
+The sender emits one UTF-8 JSON object per UDP datagram with car and track IDs,
+normalized `car_position`, world coordinates `x`, `y`, and `z`, lap timing,
+speed, gear, throttle, brake, steering angle, the three-component `acc_g`
+vector, and `lateral_g`. After a valid lap completes, the receiver uses steering,
+lateral G, and heading changes from the 3D coordinate samples to number sustained
+turns in normalized-position order. The turn numbers are added to the last lap
+and saved best-lap telemetry. Each telemetry chart overlays current, last
+completed, and best laps against normalized lap position; the best lap is loaded
+from disk and current and last laps are kept in memory. A saved last lap is
+loaded on startup and plotted when available. Lap time readouts show current,
+last, and best. The most recent valid lap is written to
+`record/<car>__<track>_last.csv`, overwriting that file on the next completed
+lap. When a completed lap beats the stored best, its telemetry is written to
+`record/<car>__<track>_best.csv`, keeping the best and last records separate.
+The live track map uses a flat X/Z view, with turns
+numbered by apex position from normalized position 0 and labels offset beside
+the track line. The best lap has blue/red throttle/brake gradients that fade
+with input strength. The last lap uses a thinner throttle line that darkens to
+black with a pale outline, plus a brighter yellow brake gradient. Both last-lap
+lines fade with input and reach opacity 1.0 at full input. The map hides
+coordinate axes and grid on a dark background. Isolated throttle spikes are
+smoothed for plotting; brief neutral gear blips above
+8 km/h are suppressed, while sustained neutral and stopped neutral remain.
 For another simulator or different fields, update the sender's `make_payload`
 function.

@@ -19,9 +19,9 @@ from typing import Any, Callable
 
 import matplotlib.pyplot as plt
 import ollama
+from matplotlib.collections import LineCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.animation import FuncAnimation
-from mpl_toolkits.mplot3d.art3d import Line3DCollection
 
 
 DEFAULT_HOST = "0.0.0.0"
@@ -126,15 +126,20 @@ class PendingLap:
 
 
 class BestLapStore:
-    """Load and save each car/track combination's best lap telemetry."""
+    """Load and save best and most recent lap telemetry per car and track."""
 
     def __init__(self, record_directory: Path = RECORD_DIRECTORY) -> None:
         self.record_directory = record_directory
         self.record_directory.mkdir(parents=True, exist_ok=True)
         self.records: dict[tuple[str, str], LapRecord | None] = {}
+        self.last_records: dict[tuple[str, str], LapRecord | None] = {}
 
     def path_for(self, car: str, track: str) -> Path:
         filename = f"{safe_name(car)}__{safe_name(track)}_best.csv"
+        return self.record_directory / filename
+
+    def last_path_for(self, car: str, track: str) -> Path:
+        filename = f"{safe_name(car)}__{safe_name(track)}_last.csv"
         return self.record_directory / filename
 
     def best_lap(self, car: str, track: str) -> LapRecord | None:
@@ -170,11 +175,70 @@ class BestLapStore:
                             flush=True,
                         )
                         telemetry = []
+                    else:
+                        telemetry = annotate_corner_numbers(telemetry)
                     record = LapRecord(best_time, telemetry)
             except (OSError, csv.Error):
                 record = None
             self.records[key] = record
         return self.records[key]
+
+    def last_lap(self, car: str, track: str) -> LapRecord | None:
+        """Load the most recently completed lap for plotting and analysis."""
+        key = (car, track)
+        if key not in self.last_records:
+            record: LapRecord | None = None
+            path = self.last_path_for(car, track)
+            try:
+                with path.open("r", newline="", encoding="utf-8") as file:
+                    rows = list(csv.DictReader(file))
+                if rows:
+                    lap_time = parse_lap_time(rows[0].get("completed_lap_time_ms"))
+                    telemetry = [
+                        {
+                            field: value
+                            for field, value in row.items()
+                            if field != "completed_lap_time_ms"
+                        }
+                        for row in rows
+                    ]
+                    positions = self._positions(telemetry)
+                    if (
+                        lap_time is None
+                        or lap_time < MIN_VALID_LAP_TIME_MS
+                        or len(positions) < 2
+                        or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN
+                    ):
+                        telemetry = []
+                    else:
+                        telemetry = annotate_corner_numbers(telemetry)
+                    record = LapRecord(lap_time, telemetry)
+            except (OSError, csv.Error):
+                record = None
+            self.last_records[key] = record
+        return self.last_records[key]
+
+    def save_last_lap(
+        self,
+        car: str,
+        track: str,
+        lap_time: int,
+        telemetry: list[dict[str, Any]],
+    ) -> Path | None:
+        """Overwrite the per-car/track CSV with the latest valid completed lap."""
+        positions = self._positions(telemetry)
+        if (
+            lap_time < MIN_VALID_LAP_TIME_MS
+            or len(positions) < 2
+            or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN
+        ):
+            return None
+        path = self.last_path_for(car, track)
+        self._write_lap_csv(path, lap_time, telemetry)
+        self.last_records[(car, track)] = LapRecord(
+            lap_time, [dict(sample) for sample in telemetry]
+        )
+        return path
 
     def save_if_better(
         self,
@@ -196,6 +260,18 @@ class BestLapStore:
             return previous_best, None
 
         path = self.path_for(car, track)
+        self._write_lap_csv(path, lap_time, telemetry)
+
+        best_record = LapRecord(lap_time, [dict(sample) for sample in telemetry])
+        self.records[(car, track)] = best_record
+        return best_record, path
+
+    @staticmethod
+    def _write_lap_csv(
+        path: Path,
+        lap_time: int,
+        telemetry: list[dict[str, Any]],
+    ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         telemetry_fields = list(
             dict.fromkeys(key for sample in telemetry for key in sample)
@@ -208,10 +284,6 @@ class BestLapStore:
                 writer.writerow(
                     {"completed_lap_time_ms": lap_time, **sample}
                 )
-
-        best_record = LapRecord(lap_time, [dict(sample) for sample in telemetry])
-        self.records[(car, track)] = best_record
-        return best_record, path
 
     @staticmethod
     def _positions(telemetry: list[dict[str, Any]]) -> list[float]:
@@ -269,8 +341,20 @@ class LapSamples:
         ):
             return
 
+        rows = annotate_corner_numbers(rows)
+        last_path = store.save_last_lap(
+            self.car,
+            self.track,
+            lap_time,
+            rows,
+        )
         self.last_lap = LapRecord(lap_time, [dict(row) for row in rows])
         self.last_lap_time = lap_time
+        if last_path is not None:
+            print(
+                f"Last completed lap saved: {last_path}",
+                flush=True,
+            )
 
         self.best_lap, saved_path = store.save_if_better(
             self.car,
@@ -331,6 +415,10 @@ class LapSamples:
         self.car = car
         self.track = track
         self.best_lap = store.best_lap(self.car, self.track)
+        if self.last_lap is None:
+            self.last_lap = store.last_lap(self.car, self.track)
+            if self.last_lap is not None:
+                self.last_lap_time = self.last_lap.lap_time_ms
 
         previous_current_lap_time = self.current_lap_time
         previous_observed_last_time = self.observed_last_lap_time
@@ -744,6 +832,279 @@ def suppress_isolated_spikes(
     return filtered
 
 
+def _finite_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _sample_lateral_g(sample: dict[str, Any]) -> float | None:
+    """Read lateral acceleration from the explicit field or AC's acc_g vector."""
+    direct = _finite_number(sample.get("lateral_g", sample.get("acc_g_x")))
+    if direct is not None:
+        return direct
+    vector: Any = sample.get("acc_g")
+    if isinstance(vector, str):
+        try:
+            vector = json.loads(vector)
+        except json.JSONDecodeError:
+            return None
+    if isinstance(vector, (list, tuple)) and vector:
+        return _finite_number(vector[0])
+    return None
+
+
+def _smooth_signal(values: list[float | None]) -> list[float | None]:
+    """Smooth one-sample noise while retaining missing values."""
+    result: list[float | None] = []
+    for index, value in enumerate(values):
+        neighbors = [
+            candidate
+            for candidate in values[max(0, index - 1) : min(len(values), index + 2)]
+            if candidate is not None
+        ]
+        result.append(sum(neighbors) / len(neighbors) if neighbors else value)
+    return result
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = round((len(ordered) - 1) * fraction)
+    return ordered[index]
+
+
+def _corner_directions(
+    steer: list[float | None],
+    lateral_g: list[float | None],
+    geometry: list[float | None],
+    steer_threshold: float,
+    lateral_threshold: float,
+    geometry_threshold: float,
+) -> tuple[list[bool], list[int], list[float]]:
+    """Combine steering, lateral G, and XZ path curvature into corner evidence."""
+    active: list[bool] = []
+    directions: list[int] = []
+    scores: list[float] = []
+    for steer_value, g_value, curve_value in zip(steer, lateral_g, geometry):
+        steer_ratio = (
+            abs(steer_value) / steer_threshold
+            if steer_value is not None
+            else 0.0
+        )
+        g_ratio = (
+            abs(g_value) / lateral_threshold if g_value is not None else 0.0
+        )
+        curve_ratio = (
+            abs(curve_value) / geometry_threshold
+            if curve_value is not None
+            else 0.0
+        )
+        steering = steer_ratio >= 1.0
+        g_loading = g_ratio >= 1.0
+        curved_path = curve_ratio >= 1.0
+        active.append(
+            (steering and (g_loading or curved_path))
+            or (g_loading and curved_path)
+        )
+        if steering and steer_value is not None:
+            directions.append(1 if steer_value > 0 else -1)
+        elif g_loading and g_value is not None:
+            directions.append(1 if g_value > 0 else -1)
+        elif curved_path and curve_value is not None:
+            directions.append(1 if curve_value > 0 else -1)
+        else:
+            directions.append(0)
+        scores.append(g_ratio + 0.3 * steer_ratio + 0.15 * curve_ratio)
+    return active, directions, scores
+
+
+def annotate_corner_numbers(
+    telemetry: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Number sustained turns and attach each turn number to its samples.
+
+    Steering and lateral G establish the driver's turn input and load. A
+    heading change derived from the world X/Z coordinates corroborates turns,
+    especially when one of the physics signals is weak at low speed.
+    """
+    count = len(telemetry)
+    annotated = [
+        {**sample, "corner_number": None, "corner_apex": False}
+        for sample in telemetry
+    ]
+    if count < 4:
+        return annotated
+
+    positions = [_finite_number(sample.get("car_position")) for sample in telemetry]
+    steer = _smooth_signal(
+        [_finite_number(sample.get("steer")) for sample in telemetry]
+    )
+    lateral_g = _smooth_signal([_sample_lateral_g(sample) for sample in telemetry])
+    xyz: list[tuple[float, float, float] | None] = []
+    for sample in telemetry:
+        x = _finite_number(sample.get("x"))
+        y = _finite_number(sample.get("y"))
+        z = _finite_number(sample.get("z"))
+        xyz.append(
+            (x, y, z)
+            if x is not None and y is not None and z is not None
+            else None
+        )
+
+    # Use 3D movement to validate each chord, then measure horizontal XZ
+    # heading change so elevation does not create false corners.
+    geometry: list[float | None] = [None] * count
+    window = 5
+    for index in range(window, count - window):
+        before = xyz[index - window]
+        pivot = xyz[index]
+        after = xyz[index + window]
+        if before is None or pivot is None or after is None:
+            continue
+        first_3d = tuple(pivot[axis] - before[axis] for axis in range(3))
+        second_3d = tuple(after[axis] - pivot[axis] for axis in range(3))
+        if math.sqrt(sum(component * component for component in first_3d)) < 0.15:
+            continue
+        if math.sqrt(sum(component * component for component in second_3d)) < 0.15:
+            continue
+        first = (pivot[0] - before[0], pivot[2] - before[2])
+        second = (after[0] - pivot[0], after[2] - pivot[2])
+        if math.hypot(*first) < 0.15 or math.hypot(*second) < 0.15:
+            continue
+        cross = first[0] * second[1] - first[1] * second[0]
+        dot = first[0] * second[0] + first[1] * second[1]
+        geometry[index] = math.atan2(cross, dot)
+
+    steer_values = [abs(value) for value in steer if value is not None]
+    g_values = [abs(value) for value in lateral_g if value is not None]
+    steer_reference = _percentile(steer_values, 0.90)
+    # AC normally reports steering in degrees; accept radians too.
+    steer_floor = 0.04 if steer_reference <= 1.5 else 2.5
+    steer_threshold = max(steer_floor, steer_reference * 0.18)
+    lateral_threshold = max(0.12, _percentile(g_values, 0.90) * 0.22)
+    geometry_threshold = math.radians(1.0)
+    active, directions, scores = _corner_directions(
+        steer,
+        lateral_g,
+        geometry,
+        steer_threshold,
+        lateral_threshold,
+        geometry_threshold,
+    )
+
+    # Join short gaps only when the turn direction agrees. This avoids making
+    # every small steering/G fluctuation a separate corner.
+    raw_groups: list[list[int]] = []
+    index = 0
+    while index < count:
+        if not active[index]:
+            index += 1
+            continue
+        end = index + 1
+        while end < count and active[end]:
+            end += 1
+        raw_groups.append(list(range(index, end)))
+        index = end
+
+    groups: list[list[int]] = []
+    for group in raw_groups:
+        if groups and group[0] - groups[-1][-1] - 1 <= 4:
+            left_direction = next(
+                (directions[i] for i in reversed(groups[-1]) if directions[i]), 0
+            )
+            right_direction = next(
+                (directions[i] for i in group if directions[i]), 0
+            )
+            if (
+                not left_direction
+                or not right_direction
+                or left_direction == right_direction
+            ):
+                groups[-1].extend(range(groups[-1][-1] + 1, group[0]))
+                groups[-1].extend(group)
+                continue
+        groups.append(group)
+
+    # Split a continuous S-bend when steering reverses and holds the new
+    # direction for at least two samples.
+    split_groups: list[list[int]] = []
+    for group in groups:
+        start = 0
+        current_direction = next((directions[i] for i in group if directions[i]), 0)
+        reverse_start: int | None = None
+        reverse_count = 0
+        for offset, row_index in enumerate(group):
+            direction = directions[row_index]
+            if current_direction and direction == -current_direction:
+                if reverse_start is None:
+                    reverse_start = offset
+                reverse_count += 1
+                if reverse_count >= 2:
+                    if reverse_start > start:
+                        split_groups.append(group[start:reverse_start])
+                    start = reverse_start
+                    current_direction = -current_direction
+                    reverse_start = None
+                    reverse_count = 0
+            elif direction == current_direction or direction == 0:
+                reverse_start = None
+                reverse_count = 0
+            elif not current_direction:
+                current_direction = direction
+        if len(group) - start:
+            split_groups.append(group[start:])
+
+    # Treat activity on both sides of the finish line as the same turn where
+    # the detected steering direction agrees.
+    if len(split_groups) >= 2:
+        first_group, last_group = split_groups[0], split_groups[-1]
+        first_position = positions[first_group[0]]
+        last_position = positions[last_group[-1]]
+        if (
+            first_position is not None
+            and last_position is not None
+            and first_position <= 0.04
+            and last_position >= 0.96
+        ):
+            first_direction = next(
+                (directions[i] for i in first_group if directions[i]), 0
+            )
+            last_direction = next(
+                (directions[i] for i in reversed(last_group) if directions[i]), 0
+            )
+            if (
+                not first_direction
+                or not last_direction
+                or first_direction == last_direction
+            ):
+                split_groups[0] = last_group + first_group
+                split_groups.pop()
+
+    valid_groups = [
+        group for group in split_groups if sum(active[row_index] for row_index in group) >= 4
+    ]
+    # Number turns by each apex's normalized lap position, never packet time.
+    numbered_groups: list[tuple[float, int, list[int]]] = []
+    for group in valid_groups:
+        apex = max(group, key=lambda row_index: scores[row_index])
+        position = positions[apex]
+        numbered_groups.append(
+            (position if position is not None else math.inf, apex, group)
+        )
+    numbered_groups.sort(key=lambda item: (item[0], item[1]))
+    for corner_number, (_position, apex, group) in enumerate(
+        numbered_groups, start=1
+    ):
+        for row_index in group:
+            annotated[row_index]["corner_number"] = corner_number
+            annotated[row_index]["corner_apex"] = row_index == apex
+    return annotated
+
+
 def telemetry_series(
     telemetry: list[dict[str, Any]],
     field: str,
@@ -813,17 +1174,17 @@ def telemetry_series(
 
 def track_map_series(
     telemetry: list[dict[str, Any]],
-) -> tuple[list[tuple[float, float, float]], list[float], list[float]]:
-    """Return plot-space coordinates and control inputs for a lap trace."""
-    coordinates: list[tuple[float, float, float]] = []
+) -> tuple[list[tuple[float, float]], list[float], list[float]]:
+    """Return a flat X/Z track trace and its throttle and brake inputs."""
+    coordinates: list[tuple[float, float]] = []
     throttles: list[float] = []
     brakes: list[float] = []
     for sample in telemetry:
         try:
-            x, y, z = (float(sample[field]) for field in ("x", "y", "z"))
+            x, z = (float(sample[field]) for field in ("x", "z"))
         except (KeyError, TypeError, ValueError):
             continue
-        if not all(math.isfinite(value) for value in (x, y, z)):
+        if not all(math.isfinite(value) for value in (x, z)):
             continue
 
         controls: list[float] = []
@@ -836,9 +1197,7 @@ def track_map_series(
                 min(1.0, max(0.0, amount)) if math.isfinite(amount) else 0.0
             )
 
-        # Matplotlib uses Z as its vertical axis. Plot AC's XZ ground plane
-        # horizontally and AC's Y height vertically.
-        coordinates.append((x, z, y))
+        coordinates.append((x, z))
         throttles.append(controls[0])
         brakes.append(controls[1])
     if len(coordinates) < 2:
@@ -846,8 +1205,81 @@ def track_map_series(
     return coordinates, suppress_isolated_spikes(throttles), brakes
 
 
+def track_map_corner_labels(
+    telemetry: list[dict[str, Any]],
+) -> list[tuple[int, float, float]]:
+    """Return one offset X/Z label point for each numbered corner."""
+    coordinate_rows: list[tuple[int, float, float]] = []
+    coordinate_index_by_row: dict[int, int] = {}
+    samples_by_corner: dict[int, list[tuple[bool, float, int, float, float]]] = {}
+    for row_index, sample in enumerate(telemetry):
+        try:
+            x, z = float(sample["x"]), float(sample["z"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not all(math.isfinite(value) for value in (x, z)):
+            continue
+        coordinate_index_by_row[row_index] = len(coordinate_rows)
+        coordinate_rows.append((row_index, x, z))
+        try:
+            corner_number = int(sample["corner_number"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        lateral_g = _sample_lateral_g(sample)
+        steer = _finite_number(sample.get("steer"))
+        strength = abs(lateral_g or 0.0) + 0.1 * abs(steer or 0.0)
+        samples_by_corner.setdefault(corner_number, []).append(
+            (sample.get("corner_apex") is True, strength, row_index, x, z)
+        )
+    if not coordinate_rows:
+        return []
+
+    x_values = [row[1] for row in coordinate_rows]
+    z_values = [row[2] for row in coordinate_rows]
+    center_x = sum(x_values) / len(x_values)
+    center_z = sum(z_values) / len(z_values)
+    offset_distance = max(
+        max(x_values) - min(x_values), max(z_values) - min(z_values)
+    )
+    offset_distance = max(4.0, offset_distance * 0.04)
+
+    labels: list[tuple[int, float, float]] = []
+    for corner_number in sorted(samples_by_corner):
+        corner_samples = samples_by_corner[corner_number]
+        apex_samples = [sample for sample in corner_samples if sample[0]]
+        _apex, _strength, row_index, x, z = max(apex_samples or corner_samples)
+        map_index = coordinate_index_by_row[row_index]
+        point_count = len(coordinate_rows)
+        before = coordinate_rows[(map_index - 4) % point_count]
+        after = coordinate_rows[(map_index + 4) % point_count]
+        tangent_x = after[1] - before[1]
+        tangent_z = after[2] - before[2]
+        tangent_length = math.hypot(tangent_x, tangent_z)
+        if tangent_length < 0.1:
+            tangent_x = coordinate_rows[(map_index + 1) % point_count][1] - x
+            tangent_z = coordinate_rows[(map_index + 1) % point_count][2] - z
+            tangent_length = math.hypot(tangent_x, tangent_z)
+        if tangent_length < 0.1:
+            labels.append((corner_number, x, z))
+            continue
+
+        normal_x = -tangent_z / tangent_length
+        normal_z = tangent_x / tangent_length
+        if (x - center_x) * normal_x + (z - center_z) * normal_z < 0:
+            normal_x = -normal_x
+            normal_z = -normal_z
+        labels.append(
+            (
+                corner_number,
+                x + normal_x * offset_distance,
+                z + normal_z * offset_distance,
+            )
+        )
+    return labels
+
+
 def plot_live(host: str, port: int) -> None:
-    """Plot lap telemetry and the best lap's 3D track when coordinates exist."""
+    """Plot lap telemetry and a numbered X/Z map from the best lap."""
     store = BestLapStore()
     coach = LocalRaceEngineer()
     samples = LapSamples(on_valid_lap=coach.submit)
@@ -867,6 +1299,12 @@ def plot_live(host: str, port: int) -> None:
         brake_cmap = LinearSegmentedColormap.from_list(
             "dark_brake", ["#512832", "#FF5964"]
         )
+        last_throttle_cmap = LinearSegmentedColormap.from_list(
+            "last_throttle", ["#AEBBC7", "#000000"]
+        )
+        last_brake_cmap = LinearSegmentedColormap.from_list(
+            "last_brake", ["#9B8400", "#FFF000"]
+        )
 
         figure = plt.figure(figsize=(16, 9.5))
         figure.set_facecolor(figure_color)
@@ -882,7 +1320,7 @@ def plot_live(host: str, port: int) -> None:
         speed_axis = figure.add_subplot(grid[1, 0])
         controls_axis = figure.add_subplot(grid[2, 0], sharex=speed_axis)
         gear_axis = figure.add_subplot(grid[3, 0], sharex=speed_axis)
-        track_axis = figure.add_subplot(grid[1:, 1], projection="3d")
+        track_axis = figure.add_subplot(grid[1:, 1])
         track_axis.grid(False)
         track_axis.set_axis_off()
         track_axis.set_facecolor(axes_color)
@@ -911,7 +1349,6 @@ def plot_live(host: str, port: int) -> None:
         controls_axis.set_ylim(-0.05, 1.05)
         gear_axis.set_ylabel("Gear (R=-1, N=0)")
         # gear_axis.set_title("Gear")
-        gear_axis.set_xlabel("Normalized Position")
         gear_axis.set_ylim(-1.5, 6.5)
         gear_axis.set_yticks(range(-1, 7), ["R", "N", "1", "2", "3", "4", "5", "6"])
 
@@ -942,10 +1379,7 @@ def plot_live(host: str, port: int) -> None:
                 [], [], color=color, linestyle=linestyle, marker=marker,
                 linewidth=1.2, markersize=3.5, drawstyle="steps-post", label=label
             )
-        (track_line,) = track_axis.plot(
-            [], [], [], color="#B8C5D3", linewidth=3.6
-        )
-        track_axis.view_init(elev=-45, azim=-60)
+        (track_line,) = track_axis.plot([], [], color="#B8C5D3", linewidth=13.0)
 
         for axis in (speed_axis, controls_axis, gear_axis):
             axis.set_facecolor(axes_color)
@@ -953,6 +1387,9 @@ def plot_live(host: str, port: int) -> None:
             axis.set_xticks([i / 10 for i in range(11)])
             axis.grid(True, color=grid_color, alpha=0.75, linewidth=0.7)
             axis.tick_params(colors=text_color, labelcolor=text_color)
+            axis.tick_params(
+                axis="x", which="both", bottom=False, top=False, labelbottom=False
+            )
             axis.xaxis.label.set_color(text_color)
             axis.yaxis.label.set_color(text_color)
             for spine in axis.spines.values():
@@ -974,10 +1411,13 @@ def plot_live(host: str, port: int) -> None:
         speed_limit = 350.0
         gear_min, gear_max = -1, 6
         plotted_best: LapRecord | None = None
-        track_overlays: list[Line3DCollection] = []
+        plotted_last: LapRecord | None = None
+        track_overlays: list[LineCollection] = []
+        last_track_overlays: list[LineCollection] = []
+        track_corner_texts: list[Any] = []
 
         def update(_frame: int) -> tuple[Any, ...]:
-            nonlocal speed_limit, gear_min, gear_max, plotted_best
+            nonlocal speed_limit, gear_min, gear_max, plotted_best, plotted_last
             while True:
                 try:
                     packet, _sender = sock.recvfrom(MAX_DATAGRAM_SIZE)
@@ -992,7 +1432,7 @@ def plot_live(host: str, port: int) -> None:
             }
             all_speeds: list[float] = []
             all_gears: list[float] = []
-            artists: list[Any] = [title, lap_times, track_line]
+            artists: list[Any] = [title, lap_times, track_line, *track_corner_texts]
             for label, telemetry in laps.items():
                 x, y = telemetry_series(telemetry, "speed_kmh")
                 speed_lines[label].set_data(x, y)
@@ -1016,38 +1456,38 @@ def plot_live(host: str, port: int) -> None:
                 for overlay in track_overlays:
                     overlay.remove()
                 track_overlays.clear()
+                for overlay in last_track_overlays:
+                    overlay.remove()
+                last_track_overlays.clear()
+                plotted_last = None
+                for corner_text in track_corner_texts:
+                    corner_text.remove()
+                track_corner_texts.clear()
 
                 best_telemetry = (
                     plotted_best.telemetry if plotted_best is not None else []
                 )
                 coordinates, throttles, brakes = track_map_series(best_telemetry)
                 if coordinates:
-                    track_line.set_data_3d(
+                    track_line.set_data(
                         [point[0] for point in coordinates],
                         [point[1] for point in coordinates],
-                        [point[2] for point in coordinates],
                     )
                     bounds = [
                         (
                             min(point[axis] for point in coordinates),
                             max(point[axis] for point in coordinates),
                         )
-                        for axis in range(3)
+                        for axis in range(2)
                     ]
                     spans = [max(high - low, 1.0) for low, high in bounds]
                     margin = max(spans) * 0.04
                     for setter, (low, high) in zip(
-                        (
-                            track_axis.set_xlim,
-                            track_axis.set_ylim,
-                            track_axis.set_zlim,
-                        ),
-                        bounds,
+                        (track_axis.set_xlim, track_axis.set_ylim), bounds
                     ):
                         setter(low - margin, high + margin)
-                    track_axis.set_box_aspect(
-                        tuple(span + 2 * margin for span in spans)
-                    )
+                    track_axis.invert_yaxis()
+                    track_axis.set_aspect("equal", adjustable="box")
 
                     segments = [
                         (coordinates[index], coordinates[index + 1])
@@ -1063,18 +1503,95 @@ def plot_live(host: str, port: int) -> None:
                             amount = (amounts[index] + amounts[index + 1]) / 2
                             if amount > 0.01:
                                 active_segments.append(segment)
-                                colors.append(color_map(amount))
+                                color = color_map(amount)
+                                colors.append(
+                                    (color[0], color[1], color[2], amount)
+                                )
                         if active_segments:
-                            overlay = Line3DCollection(
+                            overlay = LineCollection(
                                 active_segments,
                                 colors=colors,
-                                linewidths=6.0,
+                                linewidths=13.0,
                             )
-                            track_axis.add_collection3d(overlay)
+                            track_axis.add_collection(overlay)
                             track_overlays.append(overlay)
+                    for corner_number, x, z in track_map_corner_labels(best_telemetry):
+                        corner_text = track_axis.annotate(
+                            str(corner_number),
+                            (x, z),
+                            color="#FFFFFF",
+                            fontsize=10,
+                            fontweight="bold",
+                            ha="center",
+                            va="center",
+                            bbox={
+                                "boxstyle": "circle,pad=0.36",
+                                "facecolor": "#101820",
+                                "edgecolor": "#FFD166",
+                                "linewidth": 1.4,
+                            },
+                            zorder=10,
+                        )
+                        track_corner_texts.append(corner_text)
                 else:
-                    track_line.set_data_3d([], [], [])
+                    track_line.set_data([], [])
                     track_axis.set_axis_off()
+                artists.extend(track_corner_texts)
+
+            if samples.last_lap is not plotted_last:
+                plotted_last = samples.last_lap
+                for overlay in last_track_overlays:
+                    overlay.remove()
+                last_track_overlays.clear()
+                best_coordinates = (
+                    track_map_series(plotted_best.telemetry)[0]
+                    if plotted_best is not None
+                    else []
+                )
+                last_coordinates, last_throttles, last_brakes = track_map_series(
+                    plotted_last.telemetry if plotted_last is not None else []
+                )
+                if best_coordinates and last_coordinates:
+                    last_segments = [
+                        (last_coordinates[index], last_coordinates[index + 1])
+                        for index in range(len(last_coordinates) - 1)
+                    ]
+                    for amounts, color_map in (
+                        (last_throttles, last_throttle_cmap),
+                        (last_brakes, last_brake_cmap),
+                    ):
+                        active_segments = []
+                        active_amounts = []
+                        for index, segment in enumerate(last_segments):
+                            amount = (amounts[index] + amounts[index + 1]) / 2
+                            if amount > 0.01:
+                                active_segments.append(segment)
+                                active_amounts.append(amount)
+                        if active_segments:
+                            colors = [
+                                (*color_map(amount)[:3], amount)
+                                for amount in active_amounts
+                            ]
+                            if color_map is last_throttle_cmap:
+                                outline = LineCollection(
+                                    active_segments,
+                                    colors=[
+                                        (0.82, 0.87, 0.92, amount)
+                                        for amount in active_amounts
+                                    ],
+                                    linewidths=4.2,
+                                    zorder=4,
+                                )
+                                track_axis.add_collection(outline)
+                                last_track_overlays.append(outline)
+                            overlay = LineCollection(
+                                active_segments,
+                                colors=colors,
+                                linewidths=2.0,
+                                zorder=5 if color_map is last_throttle_cmap else 6,
+                            )
+                            track_axis.add_collection(overlay)
+                            last_track_overlays.append(overlay)
 
             if all_speeds:
                 needed_limit = max(
