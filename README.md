@@ -50,7 +50,8 @@ to AC shared memory.
 ## Packet format
 
 The sender emits one UTF-8 JSON object per UDP datagram with `car`, `track`,
-`car_position` (normalized 0–1), `completed_laps`, `current_lap_time` (integer
+`car_position` (normalized 0–1), world coordinates `x`, `y`, and `z`,
+`completed_laps`, `current_lap_time` (integer
 milliseconds), `current_lap_time_text`, `last_lap_time` (integer milliseconds),
 `last_lap_time_text`, `speed_kmh`, `rpm`, `gear`, `throttle`, `brake`, `clutch`,
 `steer`, and `fuel`. The receiver shows separate charts for speed, throttle and
@@ -59,5 +60,7 @@ against normalized lap position; the best lap is loaded from disk and current
 and last laps are kept in memory. Lap time readouts show current, last, and
 best. When a completed lap beats the stored best, its telemetry is written to
 `record/<car>__<track>_best.csv`, replacing the previous best for that
-combination. For another simulator or different fields, update the sender's
-`make_payload` function.
+combination. Best-lap CSV files include the coordinate samples when the sender
+provides them. The live graph shows a 3D track map only when the saved best lap
+has usable `x`, `y`, and `z` samples. For another simulator or different fields,
+update the sender's `make_payload` function.

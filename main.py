@@ -746,8 +746,29 @@ def telemetry_series(
     return positions, values
 
 
+def track_coordinates(
+    telemetry: list[dict[str, Any]],
+) -> tuple[list[float], list[float], list[float]]:
+    """Return finite 3D coordinate samples from a lap trace."""
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for sample in telemetry:
+        try:
+            x, y, z = (float(sample[field]) for field in ("x", "y", "z"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if all(math.isfinite(value) for value in (x, y, z)):
+            xs.append(x)
+            ys.append(y)
+            zs.append(z)
+    if len(xs) < 2:
+        return [], [], []
+    return xs, ys, zs
+
+
 def plot_live(host: str, port: int) -> None:
-    """Plot speed, throttle/brake, and gear for current, last, and best laps."""
+    """Plot lap telemetry and the best lap's 3D track when coordinates exist."""
     store = BestLapStore()
     coach = LocalRaceEngineer()
     samples = LapSamples(on_valid_lap=coach.submit)
@@ -756,17 +777,21 @@ def plot_live(host: str, port: int) -> None:
         sock.setblocking(False)
         print(f"Plotting live telemetry on {host}:{port} (close the window to stop)")
 
-        figure = plt.figure(figsize=(14, 10.5))
+        figure = plt.figure(figsize=(15, 9))
         grid = figure.add_gridspec(
             4,
-            1,
+            2,
             height_ratios=[0.28, 1, 1, 1],
+            width_ratios=[1.65, 1],
             hspace=0.48,
+            wspace=0.28,
         )
-        header_axis = figure.add_subplot(grid[0])
-        speed_axis = figure.add_subplot(grid[1])
-        controls_axis = figure.add_subplot(grid[2], sharex=speed_axis)
-        gear_axis = figure.add_subplot(grid[3], sharex=speed_axis)
+        header_axis = figure.add_subplot(grid[0, :])
+        speed_axis = figure.add_subplot(grid[1, 0])
+        controls_axis = figure.add_subplot(grid[2, 0], sharex=speed_axis)
+        gear_axis = figure.add_subplot(grid[3, 0], sharex=speed_axis)
+        track_axis = figure.add_subplot(grid[1:, 1], projection="3d")
+        track_axis.set_axis_off()
         header_axis.set_axis_off()
         title = header_axis.text(
             0.0, 0.72, "Waiting for telemetry", fontsize=12, transform=header_axis.transAxes
@@ -813,6 +838,12 @@ def plot_live(host: str, port: int) -> None:
                 [], [], color=color, linestyle=linestyle, marker=marker,
                 linewidth=0.75, markersize=2.5, drawstyle="steps-post", label=label
             )
+        (track_line,) = track_axis.plot([], [], [], color="tab:green", linewidth=1.0)
+        track_axis.set_xlabel("X")
+        track_axis.set_ylabel("Y")
+        track_axis.set_zlabel("Z")
+        track_axis.set_title("Best lap track")
+        track_axis.view_init(elev=28, azim=-55)
 
         for axis in (speed_axis, controls_axis, gear_axis):
             axis.set_xlim(0.0, 1.0)
@@ -828,7 +859,7 @@ def plot_live(host: str, port: int) -> None:
         speed_axis.legend(**legend_options)
         controls_axis.legend(**legend_options)
         gear_axis.legend(**legend_options)
-        figure.subplots_adjust(left=0.1, right=0.97, top=0.98, bottom=0.07)
+        figure.subplots_adjust(left=0.07, right=0.98, top=0.97, bottom=0.07)
         speed_limit = 350.0
         gear_min, gear_max = -1, 6
 
@@ -848,7 +879,7 @@ def plot_live(host: str, port: int) -> None:
             }
             all_speeds: list[float] = []
             all_gears: list[float] = []
-            artists: list[Any] = [title, lap_times]
+            artists: list[Any] = [title, lap_times, track_line]
             for label, telemetry in laps.items():
                 x, y = telemetry_series(telemetry, "speed_kmh")
                 speed_lines[label].set_data(x, y)
@@ -866,6 +897,31 @@ def plot_live(host: str, port: int) -> None:
                 gear_lines[label].set_data(x, y)
                 all_gears.extend(y)
                 artists.append(gear_lines[label])
+
+            best_telemetry = (
+                samples.best_lap.telemetry if samples.best_lap is not None else []
+            )
+            track_x, track_y, track_z = track_coordinates(best_telemetry)
+            if track_x:
+                track_axis.set_axis_on()
+                track_line.set_data_3d(track_x, track_y, track_z)
+                bounds = [
+                    (min(values), max(values))
+                    for values in (track_x, track_y, track_z)
+                ]
+                spans = [max(high - low, 1.0) for low, high in bounds]
+                margin = max(spans) * 0.04
+                for setter, (low, high) in zip(
+                    (track_axis.set_xlim, track_axis.set_ylim, track_axis.set_zlim),
+                    bounds,
+                ):
+                    setter(low - margin, high + margin)
+                track_axis.set_box_aspect(
+                    tuple(span + 2 * margin for span in spans)
+                )
+            else:
+                track_line.set_data_3d([], [], [])
+                track_axis.set_axis_off()
 
             if all_speeds:
                 needed_limit = max(
