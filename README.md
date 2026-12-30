@@ -72,7 +72,9 @@ normalized-position x ticks. The best lap has blue/red throttle/brake gradients 
 with input strength. The last lap uses a thinner throttle line that darkens to
 black with a pale outline, plus a brighter yellow brake gradient. Both last-lap
 lines fade with input and reach opacity 1.0 at full input. The map hides
-coordinate axes and grid on a dark background. Isolated throttle spikes are
+coordinate axes and grid on a dark background. A moving 10-second current-lap
+trail shows throttle in green and brake in magenta, with a white marker at the
+car's current position. Isolated throttle spikes are
 smoothed for plotting; brief neutral gear blips above
 8 km/h are suppressed, while sustained neutral and stopped neutral remain.
 For another simulator or different fields, update the sender's `make_payload`

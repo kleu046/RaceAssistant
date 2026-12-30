@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left, bisect_right
+from collections import deque
 import csv
 import json
 import math
@@ -308,6 +309,7 @@ class LapSamples:
         | None = None,
     ) -> None:
         self.current_telemetry: list[dict[str, Any]] = []
+        self.current_map_trace: deque[tuple[float, float, float, float, float]] = deque()
         self.last_lap: LapRecord | None = None
         self.best_lap: LapRecord | None = None
         self.last_position: float | None = None
@@ -321,6 +323,16 @@ class LapSamples:
         self.car = ""
         self.track = ""
         self.on_valid_lap = on_valid_lap
+
+    def recent_map_trace(
+        self,
+        seconds: float = 10.0,
+    ) -> list[tuple[float, float, float, float, float]]:
+        """Return current-lap X/Z controls received within the time window."""
+        cutoff = time.monotonic() - seconds
+        while self.current_map_trace and self.current_map_trace[0][0] < cutoff:
+            self.current_map_trace.popleft()
+        return list(self.current_map_trace)
 
     def _finish_lap(
         self,
@@ -405,6 +417,7 @@ class LapSamples:
         track = str(value.get("track", self.track))
         if self.car and (car != self.car or track != self.track):
             self.current_telemetry.clear()
+            self.current_map_trace.clear()
             self.last_lap = None
             self.lap_started = False
             self.last_position = None
@@ -447,6 +460,21 @@ class LapSamples:
                 **value,
             }
             self.current_telemetry.append(sample)
+            x = _finite_number(value.get("x"))
+            z = _finite_number(value.get("z"))
+            if x is not None and z is not None:
+                throttle = _finite_number(value.get("throttle")) or 0.0
+                brake = _finite_number(value.get("brake")) or 0.0
+                self.current_map_trace.append(
+                    (
+                        time.monotonic(),
+                        x,
+                        z,
+                        min(1.0, max(0.0, throttle)),
+                        min(1.0, max(0.0, brake)),
+                    )
+                )
+            self.recent_map_trace()
             if position <= 0.05:
                 self.lap_started = True
 
@@ -458,6 +486,7 @@ class LapSamples:
             and completed_laps < self.completed_laps
         ):
             self.current_telemetry.clear()
+            self.current_map_trace.clear()
             self.pending_lap = None
             self.lap_started = False
             self.completed_laps = completed_laps
@@ -517,6 +546,7 @@ class LapSamples:
                 expires_at=time.monotonic() + 0.75,
             )
             self.current_telemetry = []
+            self.current_map_trace.clear()
             self.lap_started = False
             counter_confirms = (
                 completed_laps is not None
@@ -1241,6 +1271,12 @@ def plot_live(host: str, port: int) -> None:
         last_brake_cmap = LinearSegmentedColormap.from_list(
             "last_brake", ["#9B8400", "#FFF000"]
         )
+        current_throttle_cmap = LinearSegmentedColormap.from_list(
+            "current_throttle", ["#24482A", "#8CFF54"]
+        )
+        current_brake_cmap = LinearSegmentedColormap.from_list(
+            "current_brake", ["#48204F", "#F36BFF"]
+        )
 
         figure = plt.figure(figsize=(16, 9.5))
         figure.set_facecolor(figure_color)
@@ -1316,6 +1352,21 @@ def plot_live(host: str, port: int) -> None:
                 linewidth=1.2, markersize=3.5, drawstyle="steps-post", label=label
             )
         (track_line,) = track_axis.plot([], [], color="#B8C5D3", linewidth=13.0)
+        current_throttle_overlay = LineCollection([], linewidths=3.2, zorder=8)
+        current_brake_overlay = LineCollection([], linewidths=3.2, zorder=8)
+        track_axis.add_collection(current_throttle_overlay)
+        track_axis.add_collection(current_brake_overlay)
+        (current_position_marker,) = track_axis.plot(
+            [],
+            [],
+            linestyle="None",
+            marker="o",
+            markersize=8,
+            markerfacecolor="#FFFFFF",
+            markeredgecolor="#101820",
+            markeredgewidth=1.5,
+            zorder=12,
+        )
 
         for axis in (speed_axis, controls_axis, gear_axis):
             axis.set_facecolor(axes_color)
@@ -1373,7 +1424,15 @@ def plot_live(host: str, port: int) -> None:
             }
             all_speeds: list[float] = []
             all_gears: list[float] = []
-            artists: list[Any] = [title, lap_times, track_line, *track_corner_texts]
+            artists: list[Any] = [
+                title,
+                lap_times,
+                track_line,
+                current_throttle_overlay,
+                current_brake_overlay,
+                current_position_marker,
+                *track_corner_texts,
+            ]
             for label, telemetry in laps.items():
                 x, y = telemetry_series(telemetry, "speed_kmh")
                 speed_lines[label].set_data(x, y)
@@ -1536,6 +1595,42 @@ def plot_live(host: str, port: int) -> None:
                             )
                             track_axis.add_collection(overlay)
                             last_track_overlays.append(overlay)
+
+            recent_trace = samples.recent_map_trace(10.0)
+            current_coordinates = [(row[1], row[2]) for row in recent_trace]
+            current_segments = [
+                (current_coordinates[index], current_coordinates[index + 1])
+                for index in range(len(current_coordinates) - 1)
+            ]
+            for values, color_map, overlay in (
+                (
+                    [row[3] for row in recent_trace],
+                    current_throttle_cmap,
+                    current_throttle_overlay,
+                ),
+                (
+                    [row[4] for row in recent_trace],
+                    current_brake_cmap,
+                    current_brake_overlay,
+                ),
+            ):
+                active_segments = []
+                colors = []
+                for index, segment in enumerate(current_segments):
+                    amount = (values[index] + values[index + 1]) / 2
+                    if amount > 0.01:
+                        active_segments.append(segment)
+                        color = color_map(amount)
+                        colors.append((color[0], color[1], color[2], amount))
+                overlay.set_segments(active_segments)
+                overlay.set_color(colors if colors else "none")
+            if current_coordinates:
+                current_position_marker.set_data(
+                    [current_coordinates[-1][0]],
+                    [current_coordinates[-1][1]],
+                )
+            else:
+                current_position_marker.set_data([], [])
 
             if all_speeds:
                 needed_limit = max(
