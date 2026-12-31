@@ -50,11 +50,16 @@ class BestLapStore:
                     rows = list(csv.DictReader(file))
                 if rows:
                     best_time = parse_lap_time(rows[0].get("completed_lap_time_ms"))
+                    tyre_compound = self._record_compound(rows[0])
                     telemetry = [
                         {
                             key: value
                             for key, value in row.items()
-                            if key != "completed_lap_time_ms"
+                            if key
+                            not in {
+                                "completed_lap_time_ms",
+                                "completed_lap_tyre_compound",
+                            }
                         }
                         for row in rows
                     ]
@@ -75,7 +80,7 @@ class BestLapStore:
                         telemetry = []
                     else:
                         telemetry = annotate_corner_numbers(telemetry)
-                    record = LapRecord(best_time, telemetry)
+                    record = LapRecord(best_time, telemetry, tyre_compound)
             except (OSError, csv.Error):
                 record = None
             self.records[key] = record
@@ -92,11 +97,16 @@ class BestLapStore:
                     rows = list(csv.DictReader(file))
                 if rows:
                     lap_time = parse_lap_time(rows[0].get("completed_lap_time_ms"))
+                    tyre_compound = self._record_compound(rows[0])
                     telemetry = [
                         {
                             field: value
                             for field, value in row.items()
-                            if field != "completed_lap_time_ms"
+                            if field
+                            not in {
+                                "completed_lap_time_ms",
+                                "completed_lap_tyre_compound",
+                            }
                         }
                         for row in rows
                     ]
@@ -110,7 +120,7 @@ class BestLapStore:
                         telemetry = []
                     else:
                         telemetry = annotate_corner_numbers(telemetry)
-                    record = LapRecord(lap_time, telemetry)
+                    record = LapRecord(lap_time, telemetry, tyre_compound)
             except (OSError, csv.Error):
                 record = None
             self.last_records[key] = record
@@ -122,6 +132,7 @@ class BestLapStore:
         track: str,
         lap_time: int,
         telemetry: list[dict[str, Any]],
+        tyre_compound: str | None = None,
     ) -> Path | None:
         """Overwrite the per-car/track CSV with the latest valid completed lap."""
         positions = self._positions(telemetry)
@@ -132,9 +143,10 @@ class BestLapStore:
         ):
             return None
         path = self.last_path_for(car, track)
-        self._write_lap_csv(path, lap_time, telemetry)
+        tyre_compound = self._lap_compound(telemetry, tyre_compound)
+        self._write_lap_csv(path, lap_time, tyre_compound, telemetry)
         self.last_records[(car, track)] = LapRecord(
-            lap_time, [dict(sample) for sample in telemetry]
+            lap_time, [dict(sample) for sample in telemetry], tyre_compound
         )
         return path
 
@@ -144,6 +156,7 @@ class BestLapStore:
         track: str,
         lap_time: int,
         telemetry: list[dict[str, Any]],
+        tyre_compound: str | None = None,
     ) -> tuple[LapRecord | None, Path | None]:
         """Save all samples only when this valid lap beats the stored best."""
         previous_best = self.best_lap(car, track)
@@ -157,10 +170,13 @@ class BestLapStore:
         if len(positions) < 2 or max(positions) - min(positions) < MIN_LAP_POSITION_SPAN:
             return previous_best, None
 
+        tyre_compound = self._lap_compound(telemetry, tyre_compound)
         path = self.path_for(car, track)
-        self._write_lap_csv(path, lap_time, telemetry)
+        self._write_lap_csv(path, lap_time, tyre_compound, telemetry)
 
-        best_record = LapRecord(lap_time, [dict(sample) for sample in telemetry])
+        best_record = LapRecord(
+            lap_time, [dict(sample) for sample in telemetry], tyre_compound
+        )
         self.records[(car, track)] = best_record
         return best_record, path
 
@@ -168,20 +184,46 @@ class BestLapStore:
     def _write_lap_csv(
         path: Path,
         lap_time: int,
+        tyre_compound: str | None,
         telemetry: list[dict[str, Any]],
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         telemetry_fields = list(
             dict.fromkeys(key for sample in telemetry for key in sample)
         )
-        fieldnames = ["completed_lap_time_ms", *telemetry_fields]
+        fieldnames = [
+            "completed_lap_time_ms",
+            "completed_lap_tyre_compound",
+            *telemetry_fields,
+        ]
         with path.open("w", newline="", encoding="utf-8") as file:
             writer = csv.DictWriter(file, fieldnames=fieldnames)
             writer.writeheader()
             for sample in telemetry:
                 writer.writerow(
-                    {"completed_lap_time_ms": lap_time, **sample}
+                    {
+                        "completed_lap_time_ms": lap_time,
+                        "completed_lap_tyre_compound": tyre_compound or "",
+                        **sample,
+                    }
                 )
+
+    @staticmethod
+    def _record_compound(row: dict[str, Any]) -> str | None:
+        compound = row.get("completed_lap_tyre_compound") or row.get("tyre_compound")
+        compound = str(compound).strip() if compound is not None else ""
+        return compound or None
+
+    @staticmethod
+    def _lap_compound(
+        telemetry: list[dict[str, Any]],
+        fallback: str | None = None,
+    ) -> str | None:
+        for sample in telemetry:
+            compound = sample.get("tyre_compound")
+            if compound is not None and str(compound).strip():
+                return str(compound).strip()
+        return fallback.strip() if fallback and fallback.strip() else None
 
     @staticmethod
     def _positions(telemetry: list[dict[str, Any]]) -> list[float]:
@@ -217,6 +259,7 @@ class LapSamples:
         self.lap_started = False
         self.car = ""
         self.track = ""
+        self.tyre_compound = ""
         self.on_valid_lap = on_valid_lap
 
     def recent_map_trace(
@@ -255,8 +298,11 @@ class LapSamples:
             self.track,
             lap_time,
             rows,
+            self.tyre_compound,
         )
-        self.last_lap = LapRecord(lap_time, [dict(row) for row in rows])
+        self.last_lap = LapRecord(
+            lap_time, [dict(row) for row in rows], self.tyre_compound or None
+        )
         self.last_lap_time = lap_time
         if last_path is not None:
             print(
@@ -269,6 +315,7 @@ class LapSamples:
             self.track,
             lap_time,
             rows,
+            self.tyre_compound,
         )
         if saved_path is not None:
             print(
@@ -310,7 +357,16 @@ class LapSamples:
 
         car = str(value.get("car", self.car))
         track = str(value.get("track", self.track))
-        if self.car and (car != self.car or track != self.track):
+        tyre_compound = str(
+            value.get("tyre_compound", self.tyre_compound) or ""
+        ).strip()
+        car_or_track_changed = bool(self.car) and (
+            car != self.car or track != self.track
+        )
+        compound_changed = bool(self.tyre_compound) and (
+            tyre_compound.casefold() != self.tyre_compound.casefold()
+        )
+        if car_or_track_changed:
             self.current_telemetry.clear()
             self.current_map_trace.clear()
             self.last_lap = None
@@ -319,10 +375,24 @@ class LapSamples:
             self.completed_laps = None
             self.lap_counter_at_start = None
             self.pending_lap = None
+            self.current_lap_time = None
+            self.last_lap_time = None
+            self.observed_last_lap_time = None
+        elif compound_changed:
+            # A compound change cannot produce a complete lap trace. Keep the
+            # saved records, but start collecting from the next start/finish.
+            self.current_telemetry.clear()
+            self.current_map_trace.clear()
+            self.lap_started = False
+            self.last_position = None
+            self.lap_counter_at_start = completed_laps
+            self.pending_lap = None
+            self.current_lap_time = None
             self.last_lap_time = None
             self.observed_last_lap_time = None
         self.car = car
         self.track = track
+        self.tyre_compound = tyre_compound
         self.best_lap = store.best_lap(self.car, self.track)
         if self.last_lap is None:
             self.last_lap = store.last_lap(self.car, self.track)

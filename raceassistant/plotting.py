@@ -23,6 +23,19 @@ from .telemetry import (
 )
 
 
+def _record_matches_compound(
+    record: LapRecord | None,
+    tyre_compound: str,
+) -> bool:
+    """Only compare records with a known, matching live tyre compound."""
+    if record is None or not tyre_compound or not record.tyre_compound:
+        return False
+    return (
+        record.tyre_compound.strip().casefold()
+        == tyre_compound.strip().casefold()
+    )
+
+
 def plot_live(host: str, port: int) -> None:
     """Plot lap telemetry and a numbered X/Z map from the best lap."""
     store = BestLapStore()
@@ -196,10 +209,20 @@ def plot_live(host: str, port: int) -> None:
                     break
                 samples.add_packet(packet, store)
 
+            matching_last = (
+                samples.last_lap
+                if _record_matches_compound(samples.last_lap, samples.tyre_compound)
+                else None
+            )
+            matching_best = (
+                samples.best_lap
+                if _record_matches_compound(samples.best_lap, samples.tyre_compound)
+                else None
+            )
             laps = {
                 "Current": samples.current_telemetry,
-                "Last": samples.last_lap.telemetry if samples.last_lap else [],
-                "Best": samples.best_lap.telemetry if samples.best_lap else [],
+                "Last": matching_last.telemetry if matching_last else [],
+                "Best": matching_best.telemetry if matching_best else [],
             }
             all_speeds: list[float] = []
             all_gears: list[float] = []
@@ -230,8 +253,8 @@ def plot_live(host: str, port: int) -> None:
                 all_gears.extend(y)
                 artists.append(gear_lines[label])
 
-            if samples.best_lap is not plotted_best:
-                plotted_best = samples.best_lap
+            if matching_best is not plotted_best:
+                plotted_best = matching_best
                 for overlay in track_overlays:
                     overlay.remove()
                 track_overlays.clear()
@@ -248,6 +271,7 @@ def plot_live(host: str, port: int) -> None:
                 )
                 coordinates, throttles, brakes = track_map_series(best_telemetry)
                 if coordinates:
+                    track_axis.set_axis_on()
                     track_line.set_data(
                         [point[0] for point in coordinates],
                         [point[1] for point in coordinates],
@@ -320,8 +344,8 @@ def plot_live(host: str, port: int) -> None:
                     track_axis.set_axis_off()
                 artists.extend(track_corner_texts)
 
-            if samples.last_lap is not plotted_last:
-                plotted_last = samples.last_lap
+            if matching_last is not plotted_last:
+                plotted_last = matching_last
                 for overlay in last_track_overlays:
                     overlay.remove()
                 last_track_overlays.clear()
@@ -429,15 +453,16 @@ def plot_live(host: str, port: int) -> None:
                     labels = ["R" if tick == -1 else "N" if tick == 0 else str(tick) for tick in ticks]
                     gear_axis.set_yticks(ticks, labels)
 
-            if samples.car or samples.track:
-                title.set_text(f"{samples.car}  {samples.track}")
-            last_time = samples.last_lap_time
-            if last_time is None and samples.last_lap is not None:
-                last_time = samples.last_lap.lap_time_ms
-            best_time = samples.best_lap.lap_time_ms if samples.best_lap else None
+            if samples.car or samples.track or samples.tyre_compound:
+                compound_label = (
+                    f" [{samples.tyre_compound}]" if samples.tyre_compound else ""
+                )
+                title.set_text(f"{samples.car}{compound_label}  {samples.track}")
+            last_time = matching_last.lap_time_ms if matching_last else None
+            best_time = matching_best.lap_time_ms if matching_best else None
             best_trace_note = (
                 " (trace unavailable)"
-                if samples.best_lap is not None and not samples.best_lap.telemetry
+                if matching_best is not None and not matching_best.telemetry
                 else ""
             )
             lap_times.set_text(

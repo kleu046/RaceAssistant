@@ -49,6 +49,7 @@ def make_payload(static: Any, physics: Any, graphics: Any) -> dict[str, Any]:
     return {
         "car": static.car_model,
         "track": static.track,
+        "tyre_compound": graphics.tyre_compound,
         "car_position": graphics.normalized_car_position,
         "x": float(graphics.car_coordinates[0]),
         "y": float(graphics.car_coordinates[1]),

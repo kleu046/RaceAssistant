@@ -72,18 +72,20 @@ to AC shared memory.
 ## Packet format
 
 The sender emits one UTF-8 JSON object per UDP datagram with car and track IDs,
-normalized `car_position`, world coordinates `x`, `y`, and `z`, lap timing,
-speed, gear, throttle, brake, steering angle, the three-component `acc_g`
-vector, and `lateral_g`. After a valid lap completes, the receiver uses steering
-and horizontal X/Z path curvature to detect sustained turns. Lateral G supports
+`tyre_compound`, normalized `car_position`, world coordinates `x`, `y`, and `z`,
+lap timing, speed, gear, throttle, brake, steering angle, the three-component
+`acc_g` vector, and `lateral_g`. After a valid lap completes, the receiver uses
+steering and horizontal X/Z path curvature to detect sustained turns. Lateral G supports
 strong-curvature detections but cannot create a corner on its own, reducing
 false turns from steering corrections. Turns are numbered by apex
 `car_position`. The turn numbers are added to the last lap
 and saved best-lap telemetry. Each telemetry chart overlays current, last
 completed, and best laps against normalized lap position; the best lap is loaded
-from disk and current and last laps are kept in memory. A saved last lap is
-loaded on startup and plotted when available. Lap time readouts show current,
-last, and best. The most recent valid lap is written to
+from disk and current and last laps are kept in memory. The plot overlays
+current telemetry with last and best laps only when their tyre compound matches
+the current compound. The plot title shows the received compound beside the car model, and
+last and best lap times are shown only when their recorded compound matches.
+The most recent valid lap is written to
 `record/<car>__<track>_last.csv`, overwriting that file on the next completed
 lap. When a completed lap beats the stored best, its telemetry is written to
 `record/<car>__<track>_best.csv`, keeping the best and last records separate.
@@ -104,7 +106,8 @@ function.
 
 ## Lap record storage
 
-Lap records are saved locally in this project's `record/` folder as CSV files.
+Lap records are saved locally in this project's `record/` folder as CSV files,
+including the tyre compound associated with each completed lap time.
 The receiver keeps the latest valid lap and the best lap for each car and track;
 the latest file is overwritten when another valid lap completes, and the best
 file is updated only when a faster lap is recorded. These records are stored on

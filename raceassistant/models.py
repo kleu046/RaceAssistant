@@ -10,6 +10,8 @@ from typing import Any
 class LapRecord:
     lap_time_ms: int | None
     telemetry: list[dict[str, Any]]
+    tyre_compound: str | None = None
+
 
 @dataclass
 class PendingLap:
