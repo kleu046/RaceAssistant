@@ -74,17 +74,26 @@ to AC shared memory.
 The sender emits one UTF-8 JSON object per UDP datagram with car and track IDs,
 `tyre_compound`, normalized `car_position`, world coordinates `x`, `y`, and `z`,
 lap timing, speed, gear, throttle, brake, steering angle, the three-component
-`acc_g` vector, and `lateral_g`. After a valid lap completes, the receiver uses
-steering and horizontal X/Z path curvature to detect sustained turns. Lateral G supports
-strong-curvature detections but cannot create a corner on its own, reducing
-false turns from steering corrections. Turns are numbered by apex
-`car_position`. The turn numbers are added to the last lap
+`acc_g` vector, and `lateral_g`. On receipt, text metadata is cleaned of
+nonprinting characters and numeric signals are converted to finite values;
+invalid required position or speed drops the packet, while invalid optional
+signals are left unavailable to downstream analysis. After a valid lap
+completes, the receiver uses steering and horizontal X/Z path curvature to
+detect sustained turns. Lateral G supports strong-curvature detections but
+cannot create a corner on its own, reducing false turns from steering
+corrections. Turns are numbered by apex `car_position`. The turn numbers are
+added to the last lap
 and saved best-lap telemetry. Each telemetry chart overlays current, last
 completed, and best laps against normalized lap position; the best lap is loaded
 from disk and current and last laps are kept in memory. The plot overlays
 current telemetry with last and best laps only when their tyre compound matches
 the current compound. The plot title shows the received compound beside the car model, and
 last and best lap times are shown only when their recorded compound matches.
+The race engineer compares a lap against the stored best only when both tyre
+compounds are known and match. It ranks short zones where elapsed time falls
+further behind, then uses detected-corner entry, apex, exit, braking, and
+throttle data to support one testable focus. Corner numbers are inferred from
+telemetry and are only used as turn labels when the last and best lap agree.
 The most recent valid lap is written to
 `record/<car>__<track>_last.csv`, overwriting that file on the next completed
 lap. When a completed lap beats the stored best, its telemetry is written to

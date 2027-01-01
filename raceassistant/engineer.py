@@ -78,6 +78,310 @@ def summarize_lap_for_engineer(
         summarized.append(row)
     return summarized
 
+
+def summarize_corners_for_engineer(
+    telemetry: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Summarize detected corners with telemetry around each apex."""
+    grouped: dict[int, list[tuple[float, dict[str, Any]]]] = {}
+    positioned_rows: list[tuple[float, dict[str, Any]]] = []
+    for sample in telemetry:
+        try:
+            position = float(sample["car_position"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(position) or not 0.0 <= position <= 1.0:
+            continue
+        positioned_rows.append((position, sample))
+        try:
+            corner_value = float(sample["corner_number"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(corner_value) or not corner_value.is_integer():
+            continue
+        grouped.setdefault(int(corner_value), []).append((position, sample))
+
+    apexes: dict[int, tuple[float, dict[str, Any]]] = {}
+    for corner_number, rows in grouped.items():
+        apex_rows = [
+            (position, sample)
+            for position, sample in rows
+            if sample.get("corner_apex") is True
+        ]
+        if apex_rows:
+            apexes[corner_number] = apex_rows[0]
+
+    corners: list[dict[str, Any]] = []
+    for corner_number, rows in sorted(grouped.items()):
+        if corner_number not in apexes:
+            continue
+        apex_position, apex_sample = apexes[corner_number]
+
+        def offset(position: float) -> float:
+            return (position - apex_position + 0.5) % 1.0 - 0.5
+
+        around_apex = sorted(rows, key=lambda row: offset(row[0]))
+
+        def value(sample: dict[str, Any], field: str) -> float | None:
+            try:
+                number = float(sample[field])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+            return number if math.isfinite(number) else None
+
+        corner_offsets = [offset(position) for position, _sample in around_apex]
+        previous_offsets = [
+            offset(other_position)
+            for other_number, (other_position, _sample) in apexes.items()
+            if other_number != corner_number and offset(other_position) < 0.0
+        ]
+        following_offsets = [
+            offset(other_position)
+            for other_number, (other_position, _sample) in apexes.items()
+            if other_number != corner_number and offset(other_position) > 0.0
+        ]
+        previous_apex = max(previous_offsets, default=-0.5)
+        following_apex = min(following_offsets, default=0.5)
+        context_start = max(-0.12, min(corner_offsets) - 0.04, previous_apex / 2)
+        context_end = min(0.12, max(corner_offsets) + 0.04, following_apex / 2)
+        context_rows = sorted(
+            (
+                (offset(position), sample)
+                for position, sample in positioned_rows
+                if context_start <= offset(position) <= context_end
+            ),
+            key=lambda row: row[0],
+        )
+
+        brakes = [
+            brake
+            for _position, sample in around_apex
+            if (brake := value(sample, "brake")) is not None
+        ]
+        throttles = [
+            throttle
+            for _position, sample in around_apex
+            if (throttle := value(sample, "throttle")) is not None
+        ]
+        braking_rows = [
+            (relative_position, sample)
+            for relative_position, sample in context_rows
+            if relative_position <= 0.0
+            and (brake := value(sample, "brake")) is not None
+            and brake > 0.05
+        ]
+        throttle_rows = [
+            (relative_position, sample)
+            for relative_position, sample in context_rows
+            if relative_position >= 0.0
+            and (throttle := value(sample, "throttle")) is not None
+            and throttle >= 0.95
+        ]
+        apex_speed = value(apex_sample, "speed_kmh")
+        entry_position = around_apex[0][0]
+        exit_position = around_apex[-1][0]
+        brake_start_position = (
+            (apex_position + braking_rows[0][0]) % 1.0 if braking_rows else None
+        )
+        throttle_pickup_position = (
+            (apex_position + throttle_rows[0][0]) % 1.0 if throttle_rows else None
+        )
+        entry_speed = value(around_apex[0][1], "speed_kmh")
+        exit_speed = value(around_apex[-1][1], "speed_kmh")
+        corner: dict[str, Any] = {
+            "turn_index": corner_number,
+            "apex_position": round(apex_position, 4),
+            "entry_position": round(entry_position, 4),
+            "exit_position": round(exit_position, 4),
+            "brake_start_position": (
+                round(brake_start_position, 4)
+                if brake_start_position is not None
+                else None
+            ),
+            "throttle_pickup_position": (
+                round(throttle_pickup_position, 4)
+                if throttle_pickup_position is not None
+                else None
+            ),
+            "entry_speed_kmh": (
+                round(entry_speed, 1) if entry_speed is not None else None
+            ),
+            "apex_speed_kmh": round(apex_speed, 1) if apex_speed is not None else None,
+            "exit_speed_kmh": (
+                round(exit_speed, 1) if exit_speed is not None else None
+            ),
+            "braking_pct": (
+                round(sum(brake > 0.05 for brake in brakes) * 100 / len(brakes))
+                if brakes
+                else None
+            ),
+            "full_throttle_pct": (
+                round(
+                    sum(throttle >= 0.95 for throttle in throttles)
+                    * 100
+                    / len(throttles)
+                )
+                if throttles
+                else None
+            ),
+        }
+        corners.append(corner)
+    return corners
+
+
+def _lap_position_distance(first: float, second: float) -> float:
+    distance = abs(first - second)
+    return min(distance, 1.0 - distance)
+
+
+def _delta_near_position(
+    trace: list[dict[str, Any]],
+    position: float,
+) -> int | None:
+    candidates: list[tuple[float, int]] = []
+    for row in trace:
+        delta = row.get("elapsed_delta_vs_best_ms")
+        if delta is None:
+            continue
+        try:
+            start_text, end_text = row["position"].split("-", 1)
+            start, end = float(start_text), float(end_text)
+            delta_value = int(delta)
+        except (KeyError, TypeError, ValueError):
+            continue
+        center = (start + end) / 2.0
+        candidates.append((_lap_position_distance(center, position), delta_value))
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def _compare_corners(
+    last_corners: list[dict[str, Any]],
+    best_corners: list[dict[str, Any]],
+    *,
+    apex_tolerance: float = 0.025,
+) -> list[dict[str, Any]]:
+    """Match corners by apex position, and trust turn labels only if indices agree."""
+    possible_matches: list[tuple[float, int, int]] = []
+    for last_index, last in enumerate(last_corners):
+        for best_index, best in enumerate(best_corners):
+            distance = _lap_position_distance(
+                last["apex_position"], best["apex_position"]
+            )
+            if distance <= apex_tolerance:
+                possible_matches.append((distance, last_index, best_index))
+
+    matched: dict[int, int] = {}
+    used_best: set[int] = set()
+    for _distance, last_index, best_index in sorted(possible_matches):
+        if last_index not in matched and best_index not in used_best:
+            matched[last_index] = best_index
+            used_best.add(best_index)
+
+    comparisons: list[dict[str, Any]] = []
+    for last_index, last in enumerate(last_corners):
+        best_index = matched.get(last_index)
+        best = best_corners[best_index] if best_index is not None else None
+        same_turn_index = best is not None and last["turn_index"] == best["turn_index"]
+        comparison: dict[str, Any] = {
+            "inferred_turn_number": last["turn_index"] if same_turn_index else None,
+            "last_turn_index": last["turn_index"],
+            "best_turn_index": best["turn_index"] if best is not None else None,
+            "apex_position": last["apex_position"],
+            "apex_match_distance": (
+                round(
+                    _lap_position_distance(
+                        last["apex_position"], best["apex_position"]
+                    ),
+                    4,
+                )
+                if best is not None
+                else None
+            ),
+            "last": last,
+            "best": best,
+        }
+        comparisons.append(comparison)
+    return comparisons
+
+
+def _rank_focus_candidates(
+    last_trace: list[dict[str, Any]],
+    corners: list[dict[str, Any]],
+    *,
+    max_candidates: int = 3,
+) -> list[dict[str, Any]]:
+    """Find short zones where elapsed time falls further behind the best lap."""
+    parsed: list[tuple[float, float, dict[str, Any]]] = []
+    for row in last_trace:
+        try:
+            start_text, end_text = row["position"].split("-", 1)
+            start, end = float(start_text), float(end_text)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if row.get("elapsed_delta_vs_best_ms") is not None:
+            parsed.append((start, end, row))
+
+    ranked: list[dict[str, Any]] = []
+    for index in range(len(parsed) - 2):
+        window = parsed[index : index + 3]
+        if any(
+            abs(window[offset][1] - window[offset + 1][0]) > 1e-6
+            for offset in range(2)
+        ):
+            continue
+        start, _first_end, first_row = window[0]
+        _last_start, end, last_row = window[-1]
+        start_delta = first_row["elapsed_delta_vs_best_ms"]
+        end_delta = last_row["elapsed_delta_vs_best_ms"]
+        time_lost = end_delta - start_delta
+        if time_lost < 5:
+            continue
+
+        def mean_field(field: str) -> float | None:
+            values = [
+                row[field]
+                for _start, _end, row in window
+                if row.get(field) is not None
+            ]
+            return round(sum(values) / len(values), 1) if values else None
+
+        candidate: dict[str, Any] = {
+            "zone_start_position": round(start, 3),
+            "zone_end_position": round(end, 3),
+            "elapsed_delta_at_start_ms": start_delta,
+            "elapsed_delta_at_end_ms": end_delta,
+            "time_lost_ms": time_lost,
+            "speed_kmh_mean": mean_field("speed_kmh_mean"),
+            "braking_pct": mean_field("braking_pct"),
+            "full_throttle_pct": mean_field("full_throttle_pct"),
+        }
+        nearby_corners = [
+            corner
+            for corner in corners
+            if corner.get("inferred_turn_number") is not None
+            and start - 0.015 <= corner["apex_position"] <= end + 0.015
+        ]
+        if len(nearby_corners) == 1:
+            candidate["inferred_turn_number"] = nearby_corners[0][
+                "inferred_turn_number"
+            ]
+        ranked.append(candidate)
+
+    selected: list[dict[str, Any]] = []
+    for candidate in sorted(ranked, key=lambda item: item["time_lost_ms"], reverse=True):
+        overlaps = any(
+            candidate["zone_start_position"] < chosen["zone_end_position"]
+            and chosen["zone_start_position"] < candidate["zone_end_position"]
+            for chosen in selected
+        )
+        if not overlaps:
+            selected.append(candidate)
+        if len(selected) >= max_candidates:
+            break
+    return selected
+
 def race_engineer_payload(
     car: str,
     track: str,
@@ -86,9 +390,16 @@ def race_engineer_payload(
 ) -> dict[str, Any]:
     """Build a compact last-versus-best comparison for the local model."""
     last_trace = summarize_lap_for_engineer(last_lap.telemetry)
+    last_compound = _clean_compound(last_lap.tyre_compound)
+    best_compound = _clean_compound(best_lap.tyre_compound) if best_lap else None
+    same_compound = bool(
+        last_compound
+        and best_compound
+        and last_compound.casefold() == best_compound.casefold()
+    )
     best_trace = (
         summarize_lap_for_engineer(best_lap.telemetry)
-        if best_lap is not None and best_lap.telemetry
+        if same_compound and best_lap is not None and best_lap.telemetry
         else []
     )
     if best_trace:
@@ -99,16 +410,69 @@ def race_engineer_payload(
             best_time = best_row.get("lap_time_ms_mean") if best_row else None
             if last_time is not None and best_time is not None:
                 row["elapsed_delta_vs_best_ms"] = round(last_time - best_time)
+
+    if best_lap is None:
+        reference_status = "best_lap_unavailable"
+    elif not last_compound or not best_compound:
+        reference_status = "compound_unknown"
+    elif not same_compound:
+        reference_status = "compound_mismatch"
+    elif not best_trace:
+        reference_status = "matching_compound_trace_unavailable"
+    else:
+        reference_status = "comparable"
+
+    last_corners = summarize_corners_for_engineer(last_lap.telemetry)
+    best_corners = (
+        summarize_corners_for_engineer(best_lap.telemetry)
+        if best_trace and best_lap
+        else []
+    )
+    corners = _compare_corners(last_corners, best_corners)
+    if best_trace:
+        for corner in corners:
+            last_corner = corner["last"]
+            entry_position = last_corner["entry_position"]
+            exit_position = last_corner["exit_position"]
+            if entry_position > exit_position:
+                continue
+            entry_delta = _delta_near_position(last_trace, entry_position)
+            exit_delta = _delta_near_position(last_trace, exit_position)
+            if entry_delta is not None and exit_delta is not None:
+                corner["time_change_through_corner_ms"] = exit_delta - entry_delta
+    focus_candidates = (
+        _rank_focus_candidates(last_trace, corners) if best_trace else []
+    )
     return {
         "car": car,
         "track": track,
         "last_lap_time_ms": last_lap.lap_time_ms,
-        "best_lap_time_ms": best_lap.lap_time_ms if best_lap else None,
+        "last_tyre_compound": last_compound,
+        "best_tyre_compound": best_compound,
+        "reference_status": reference_status,
+        "best_lap_time_ms": (
+            best_lap.lap_time_ms if best_lap and same_compound else None
+        ),
         "best_trace_available": bool(best_trace),
         "bin_width": round(1 / 50, 2),
         "last_lap": last_trace,
         "best_lap": best_trace,
+        "corner_numbering_note": (
+            "Corner indices are inferred from telemetry apex order, not verified "
+            "against an official circuit map."
+        ),
+        "corners": corners,
+        "focus_candidates": focus_candidates,
     }
+
+
+def _clean_compound(value: str | None) -> str | None:
+    if value is None:
+        return None
+    compound = "".join(
+        character for character in str(value) if character.isprintable()
+    ).strip()
+    return compound or None
 
 class LocalRaceEngineer:
     """Ask local Ollama for lap advice and speak it without blocking telemetry."""
@@ -183,22 +547,27 @@ class LocalRaceEngineer:
     def _analyze(payload: dict[str, Any]) -> str:
         system_prompt = (
             "You are a thoughtful sim-racing race engineer. Compare the driver's "
-            "last completed lap with their best lap for this exact car and track. "
-            "Use lap time, elapsed delta by normalized position, speed, throttle, "
-            "brake, gear, and steering evidence. Reason carefully, but do not show "
-            "private chain-of-thought. Give just the single most useful, testable "
-            "focus for the lap that has just started. Name the location by track "
-            "turn number (for example, Turn 4 or T4) when the track and telemetry "
-            "support that mapping. Never output normalized-position decimals. If "
-            "you cannot confidently map it to a turn, describe the braking or "
-            "acceleration zone without guessing a number. Give the telemetry "
-            "evidence and one specific experiment. Do not "
-            "invent corner names, braking markers, track layout, or guaranteed gains. "
-            "Only claim time loss where the elapsed delta supports it. Identical "
-            "traces or a 0 ms delta mean no measured loss, not proof of optimal "
-            "driving. Do not label a gear or line optimal from these signals alone. "
-            "If the best trace is unavailable, say so briefly and keep the advice "
-            "cautious. Return JSON with string fields: location, evidence, experiment."
+            "last completed lap with a comparable best lap for the same car, track, "
+            "and tyre compound. Only make lap-to-lap or time-loss claims when "
+            "reference_status is comparable and best_trace_available is true. If "
+            "the compound is unknown or different, say there is no comparable "
+            "baseline and do not use the best lap as evidence. Use the first item in "
+            "focus_candidates first: candidates are ranked by measured time lost in "
+            "a short zone where elapsed delta grew "
+            "against the best lap. If no candidates exist, do not invent a measured "
+            "loss. Use the corner summaries for entry speed, apex speed, exit speed, "
+            "braking onset, throttle pickup, and time-change evidence. A corner's "
+            "inferred_turn_number is usable only when present, and only as an official "
+            "Turn N label when the known circuit layout supports that mapping. "
+            "Otherwise describe the detected corner's braking or acceleration phase "
+            "without guessing a turn number. Give just the single "
+            "most useful, testable focus for the lap that has just started. Never "
+            "output normalized-position decimals. Do not invent corner names, "
+            "braking markers, track layout, or guaranteed gains. Identical traces "
+            "or a 0 ms delta mean no measured loss, not proof of optimal driving. "
+            "Do not label a gear or line optimal from these signals alone. If the "
+            "best trace is unavailable, say so briefly and keep the advice cautious. "
+            "Return JSON with string fields: location, evidence, experiment."
         )
         try:
             response = ollama.chat(

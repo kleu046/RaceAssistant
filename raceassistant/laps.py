@@ -339,6 +339,72 @@ class LapSamples:
         if not isinstance(value, dict):
             return False
 
+        # Clean metadata once at the input boundary so the plot, lap files, and
+        # race engineer all receive the same printable values. AC can use the
+        # U+000F control character to represent an unavailable tyre compound.
+        value = dict(value)
+        for field in ("car", "track", "tyre_compound"):
+            if field in value:
+                raw_text = value[field]
+                value[field] = (
+                    ""
+                    if raw_text is None
+                    else "".join(
+                        character
+                        for character in str(raw_text)
+                        if character.isprintable()
+                    ).strip()
+                )
+
+        numeric_bounds = {
+            "car_position": (0.0, 1.0),
+            "speed_kmh": (0.0, None),
+            "throttle": (0.0, 1.0),
+            "brake": (0.0, 1.0),
+        }
+        for field in (
+            "car_position",
+            "x",
+            "y",
+            "z",
+            "speed_kmh",
+            "gear",
+            "throttle",
+            "brake",
+            "steer",
+            "lateral_g",
+        ):
+            if field not in value:
+                continue
+            number = _finite_number(value[field])
+            bounds = numeric_bounds.get(field)
+            if number is None or (
+                bounds is not None
+                and (
+                    number < bounds[0]
+                    or (bounds[1] is not None and number > bounds[1])
+                )
+            ):
+                value[field] = None
+            else:
+                value[field] = number
+
+        acceleration = value.get("acc_g")
+        if isinstance(acceleration, str):
+            try:
+                acceleration = json.loads(acceleration)
+            except json.JSONDecodeError:
+                acceleration = None
+        if isinstance(acceleration, (list, tuple)):
+            components = [_finite_number(component) for component in acceleration]
+            value["acc_g"] = (
+                components
+                if all(component is not None for component in components)
+                else None
+            )
+        elif "acc_g" in value:
+            value["acc_g"] = None
+
         try:
             position = float(value["car_position"])
             speed = float(value["speed_kmh"])
