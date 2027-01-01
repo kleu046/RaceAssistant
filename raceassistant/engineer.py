@@ -382,6 +382,59 @@ def _rank_focus_candidates(
             break
     return selected
 
+
+def _compact_corners_for_engineer(
+    corners: list[dict[str, Any]],
+    focus_candidates: list[dict[str, Any]],
+    *,
+    max_corners: int = 5,
+) -> list[dict[str, Any]]:
+    """Keep the corners relevant to ranked loss zones in the model request."""
+    focus_turns = {
+        candidate["inferred_turn_number"]
+        for candidate in focus_candidates
+        if candidate.get("inferred_turn_number") is not None
+    }
+
+    def priority(corner: dict[str, Any]) -> tuple[int, float, float]:
+        turn_number = corner.get("inferred_turn_number")
+        change = corner.get("time_change_through_corner_ms")
+        positive_loss = max(change, 0) if change is not None else 0
+        absolute_change = abs(change) if change is not None else 0
+        return (
+            0 if turn_number in focus_turns else 1,
+            -positive_loss,
+            -absolute_change,
+        )
+
+    metric_fields = (
+        "entry_speed_kmh",
+        "apex_speed_kmh",
+        "exit_speed_kmh",
+        "brake_start_position",
+        "throttle_pickup_position",
+        "braking_pct",
+        "full_throttle_pct",
+    )
+    compact: list[dict[str, Any]] = []
+    for corner in sorted(corners, key=priority)[:max_corners]:
+        compact_corner: dict[str, Any] = {
+            "inferred_turn_number": corner.get("inferred_turn_number"),
+            "time_change_through_corner_ms": corner.get(
+                "time_change_through_corner_ms"
+            ),
+        }
+        for label in ("last", "best"):
+            values = corner.get(label)
+            compact_corner[label] = (
+                {field: values.get(field) for field in metric_fields}
+                if values is not None
+                else None
+            )
+        compact.append(compact_corner)
+    return compact
+
+
 def race_engineer_payload(
     car: str,
     track: str,
@@ -443,6 +496,7 @@ def race_engineer_payload(
     focus_candidates = (
         _rank_focus_candidates(last_trace, corners) if best_trace else []
     )
+    compact_corners = _compact_corners_for_engineer(corners, focus_candidates)
     return {
         "car": car,
         "track": track,
@@ -453,15 +507,22 @@ def race_engineer_payload(
         "best_lap_time_ms": (
             best_lap.lap_time_ms if best_lap and same_compound else None
         ),
+        "total_lap_delta_vs_best_ms": (
+            last_lap.lap_time_ms - best_lap.lap_time_ms
+            if (
+                best_lap is not None
+                and same_compound
+                and last_lap.lap_time_ms is not None
+                and best_lap.lap_time_ms is not None
+            )
+            else None
+        ),
         "best_trace_available": bool(best_trace),
-        "bin_width": round(1 / 50, 2),
-        "last_lap": last_trace,
-        "best_lap": best_trace,
         "corner_numbering_note": (
             "Corner indices are inferred from telemetry apex order, not verified "
             "against an official circuit map."
         ),
-        "corners": corners,
+        "corners": compact_corners,
         "focus_candidates": focus_candidates,
     }
 
@@ -551,7 +612,10 @@ class LocalRaceEngineer:
             "and tyre compound. Only make lap-to-lap or time-loss claims when "
             "reference_status is comparable and best_trace_available is true. If "
             "the compound is unknown or different, say there is no comparable "
-            "baseline and do not use the best lap as evidence. Use the first item in "
+            "baseline and do not use the best lap as evidence. Use "
+            "total_lap_delta_vs_best_ms for the overall result when available; "
+            "positive means slower, negative means faster. Use "
+            "the first item in "
             "focus_candidates first: candidates are ranked by measured time lost in "
             "a short zone where elapsed delta grew "
             "against the best lap. If no candidates exist, do not invent a measured "
