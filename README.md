@@ -96,8 +96,11 @@ throttle data to support one testable focus. Corner numbers are inferred from
 telemetry and are only used as turn labels when the last and best lap agree.
 The most recent valid lap is written to
 `record/<car>__<track>_last.csv`, overwriting that file on the next completed
-lap. When a completed lap beats the stored best, its telemetry is written to
-`record/<car>__<track>_best.csv`, keeping the best and last records separate.
+lap. A new best is saved separately for each tyre compound as
+`record/<car>__<track>__tyre_<compound>_best.csv`; an unavailable compound uses
+`tyre_unknown`. Existing legacy best files are imported when their recorded
+compound matches the live compound. If there is no matching best yet, a matching
+saved latest lap seeds that compound's first best.
 The live track map uses a flat X/Z view, with turns
 numbered by apex position from normalized position 0; each offset map badge
 shows the turn number and normalized position. The gear plot shows the
@@ -117,7 +120,8 @@ function.
 
 Lap records are saved locally in this project's `record/` folder as CSV files,
 including the tyre compound associated with each completed lap time.
-The receiver keeps the latest valid lap and the best lap for each car and track;
+The receiver keeps the latest valid lap per car and track, plus a separate best
+lap per car, track, and tyre compound;
 the latest file is overwritten when another valid lap completes, and the best
 file is updated only when a faster lap is recorded. These records are stored on
 the receiving computer that runs `main.py`.

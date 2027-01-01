@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import queue
+import shutil
 import subprocess
+import tempfile
 import threading
 from typing import Any
 
@@ -584,17 +587,86 @@ class LocalRaceEngineer:
             try:
                 result = subprocess.run(
                     ["ollama", "run", RACE_ENGINEER_SPEECH_MODEL, advice],
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
                     check=False,
                 )
                 if result.returncode != 0:
-                    detail = result.stderr.strip() or f"exit code {result.returncode}"
+                    detail = (
+                        result.stderr.decode("utf-8", errors="replace").strip()
+                        or f"exit code {result.returncode}"
+                    )
                     print(f"Race engineer speech error: {detail}", flush=True)
+                elif result.stdout:
+                    self._play_speech(result.stdout)
+                else:
+                    print(
+                        "Race engineer speech error: Phonon returned no audio.",
+                        flush=True,
+                    )
             except OSError as error:
                 print(f"Race engineer speech error: {error}", flush=True)
             finally:
                 self.speech_requests.task_done()
+
+    @staticmethod
+    def _play_speech(audio: bytes) -> None:
+        """Play Phonon's WAV output without writing binary audio to the terminal."""
+        if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+            print(
+                "Race engineer speech error: Phonon returned an invalid WAV file.",
+                flush=True,
+            )
+            return
+
+        if platform.system() == "Windows":
+            try:
+                import winsound
+
+                winsound.PlaySound(audio, winsound.SND_MEMORY)
+            except (OSError, RuntimeError) as error:
+                print(f"Race engineer speech error: {error}", flush=True)
+            return
+
+        if platform.system() == "Darwin":
+            player = shutil.which("afplay")
+            command: list[str] | None = [player] if player else None
+        else:
+            paplay = shutil.which("paplay")
+            aplay = shutil.which("aplay")
+            ffplay = shutil.which("ffplay")
+            command = (
+                [paplay]
+                if paplay
+                else [aplay]
+                if aplay
+                else [ffplay, "-nodisp", "-autoexit", "-loglevel", "error"]
+                if ffplay
+                else None
+            )
+        if command is None:
+            print(
+                "Race engineer speech error: no WAV playback command is available.",
+                flush=True,
+            )
+            return
+
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav") as audio_file:
+                audio_file.write(audio)
+                audio_file.flush()
+                playback = subprocess.run(
+                    [*command, audio_file.name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+            if playback.returncode != 0:
+                detail = playback.stderr.strip() or f"exit code {playback.returncode}"
+                print(f"Race engineer speech error: {detail}", flush=True)
+        except OSError as error:
+            print(f"Race engineer speech error: {error}", flush=True)
 
     @staticmethod
     def _spoken_advice(feedback: str) -> str | None:

@@ -9,5 +9,5 @@ PREVIEW_BYTES = 48
 RECORD_DIRECTORY = Path(__file__).resolve().parent.parent / "record"
 MIN_VALID_LAP_TIME_MS = 15_000
 MIN_LAP_POSITION_SPAN = 0.95
-RACE_ENGINEER_MODEL = "deepseek-r1:8b"
+RACE_ENGINEER_MODEL = "qwen3.5:4b"
 RACE_ENGINEER_SPEECH_MODEL = "phonon"
